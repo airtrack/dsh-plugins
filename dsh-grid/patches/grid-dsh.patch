@@ -1,0 +1,349 @@
+--- a/src/api/http.ts
++++ b/src/api/http.ts
+@@ -1,4 +1,15 @@
+ import type { Problem } from '../../shared/types';
++
++/**
++ * The DSH Host half mounts the BFF under this prefix. The vendored app still
++ * asks for `/api/...`; every relative URL is rewritten here.
++ */
++export const API_PREFIX = '/plugin-grid';
++
++export function withApiPrefix(url: string): string {
++  if (!url.startsWith('/api/')) return url;
++  return `${API_PREFIX}${url}`;
++}
+ 
+ export class ApiError extends Error {
+   status: number;
+@@ -101,11 +112,11 @@
+ ): Promise<T> {
+   let response: Response;
+   try {
+-    response = await fetch(url, { ...init, signal: options.signal ?? init.signal });
++    response = await fetch(withApiPrefix(url), { ...init, signal: options.signal ?? init.signal });
+   } catch (error) {
+     if (error instanceof DOMException && error.name === 'AbortError') throw error;
+     throw new ApiError(
+-      '无法连接控制台 BFF，请确认 `npm run dev` 的 server 进程正在运行。',
++      '无法连接 Grid 插件服务，请重启 DSH 后重试。',
+       0,
+       'network_error'
+     );
+--- a/src/api/autoproxy.ts
++++ b/src/api/autoproxy.ts
+@@ -14,10 +14,10 @@
+   StaticConfig,
+   Status,
+ } from '../../shared/types';
+-import { ApiError, jsonBody, toApiError } from './http';
++import { API_PREFIX, ApiError, jsonBody, toApiError } from './http';
+ 
+ const proxyBase = (instanceId: string) =>
+-  `/api/instances/${encodeURIComponent(instanceId)}/proxy`;
++  `${API_PREFIX}/api/instances/${encodeURIComponent(instanceId)}/proxy`;
+ 
+ async function autoproxyJson<T>(
+   instanceId: string,
+@@ -29,7 +29,7 @@
+     response = await fetch(`${proxyBase(instanceId)}${path}`, init);
+   } catch {
+     throw new ApiError(
+-      '无法连接控制台 BFF，请确认服务端进程仍在运行。',
++      '无法连接 Grid 插件服务，请重启 DSH 后重试。',
+       0,
+       'network_error'
+     );
+--- a/src/components/Icon.tsx
++++ b/src/components/Icon.tsx
+@@ -14,7 +14,7 @@
+       aria-hidden="true"
+       {...props}
+     >
+-      <use href={`#i-${name}`} />
++      <use href={`#grid-i-${name}`} />
+     </svg>
+   );
+ }
+--- a/src/components/Layout.tsx
++++ b/src/components/Layout.tsx
+@@ -11,7 +11,6 @@
+ import { Icon } from './Icon';
+ import { IconButton } from './primitives';
+ import { useToast } from './Toast';
+-import { applyTheme, readTheme, type Theme } from '../lib/theme';
+ import { gatewaysocksFullLabel, gatewaysocksLabel } from '../lib/gatewaysocks';
+ import { stunnelFullLabel, stunnelHealth, stunnelLabel } from '../lib/stunnel';
+ 
+@@ -36,7 +35,6 @@
+   const stunnelMetas = useStunnelMetas(stunnelInstances);
+   const stunnelStatuses = useStunnelStatuses(stunnelInstances);
+   const [mobileOpen, setMobileOpen] = useState(false);
+-  const [theme, setTheme] = useState<Theme>(() => readTheme());
+ 
+   const selectedInstanceParam = searchParams.get('instance');
+   const activeAutoproxyId = selectedInstanceParam ?? autoproxyInstances[0]?.id;
+@@ -49,17 +47,6 @@
+   const selectedStunnel = stunnelInstances.find(
+     (instance) => instance.id === selectedInstanceParam
+   );
+-
+-  useEffect(() => {
+-    document.body.classList.toggle('nav-open', mobileOpen);
+-    return () => document.body.classList.remove('nav-open');
+-  }, [mobileOpen]);
+-
+-  useEffect(() => {
+-    applyTheme(theme);
+-  }, [theme]);
+-
+-  const nextTheme: Theme = theme === 'dark' ? 'light' : 'dark';
+ 
+   useEffect(() => {
+     setMobileOpen(false);
+@@ -160,7 +147,7 @@
+   }
+ 
+   return (
+-    <div className="app">
++    <div className={`app ${mobileOpen ? 'nav-open' : ''}`.trim()}>
+       <aside className="rail" id="rail">
+         <Link className="brand" to="/" onClick={closeMobile}>
+           <span className="logo" aria-hidden="true">
+@@ -343,22 +330,14 @@
+             className="icon-btn mobile-menu"
+             type="button"
+             aria-label="打开导航"
++            aria-expanded={mobileOpen}
++            aria-controls="rail"
+             onClick={() => setMobileOpen(true)}
+           >
+             <Icon name="menu" />
+           </button>
+           <div className="crumbs">{crumbs}</div>
+           <div className="topbar-actions">
+-            <button
+-              className="btn theme-toggle"
+-              type="button"
+-              onClick={() => setTheme(nextTheme)}
+-              aria-label={nextTheme === 'light' ? '切换到浅色主题' : '切换到深色主题'}
+-              title={nextTheme === 'light' ? '切换到浅色主题' : '切换到深色主题'}
+-            >
+-              <Icon name={theme === 'dark' ? 'sun' : 'moon'} />
+-              <span className="theme-toggle-label">{nextTheme === 'light' ? '浅色' : '深色'}</span>
+-            </button>
+             <button className="btn" type="button" onClick={refreshAll}>
+               <Icon name="refresh" />
+               <span className="btn-label">刷新</span>
+--- a/src/components/Modal.tsx
++++ b/src/components/Modal.tsx
+@@ -1,4 +1,4 @@
+-import { useEffect } from 'react';
++import { useEffect, useRef } from 'react';
+ import { Icon } from './Icon';
+ import { IconButton } from './primitives';
+ 
+@@ -23,17 +23,25 @@
+   children,
+   footer,
+ }: ModalProps) {
++  const dialogRef = useRef<HTMLElement | null>(null);
++
++  useEffect(() => {
++    if (!open) return;
++    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
++    dialogRef.current?.focus();
++    return () => {
++      if (previous?.isConnected) previous.focus();
++    };
++  }, [open]);
++
+   useEffect(() => {
+     if (!open) return;
+     const onKey = (event: KeyboardEvent) => {
+       if (event.key === 'Escape') onClose();
+     };
+     document.addEventListener('keydown', onKey);
+-    const previous = document.body.style.overflow;
+-    document.body.style.overflow = 'hidden';
+     return () => {
+       document.removeEventListener('keydown', onKey);
+-      document.body.style.overflow = previous;
+     };
+   }, [open, onClose]);
+ 
+@@ -47,7 +55,14 @@
+         if (event.target === event.currentTarget) onClose();
+       }}
+     >
+-      <section className={`modal ${wide ? 'wide' : ''}`} role="dialog" aria-modal="true" aria-label={title}>
++      <section
++        className={`modal ${wide ? 'wide' : ''}`}
++        role="dialog"
++        aria-modal="true"
++        aria-label={title}
++        ref={dialogRef}
++        tabIndex={-1}
++      >
+         <header className="modal-head">
+           <div className="icon-wrap">
+             <Icon name={icon} />
+@@ -88,17 +103,25 @@
+   children,
+   footer,
+ }: DrawerProps) {
++  const drawerRef = useRef<HTMLElement | null>(null);
++
++  useEffect(() => {
++    if (!open) return;
++    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
++    drawerRef.current?.focus();
++    return () => {
++      if (previous?.isConnected) previous.focus();
++    };
++  }, [open]);
++
+   useEffect(() => {
+     if (!open) return;
+     const onKey = (event: KeyboardEvent) => {
+       if (event.key === 'Escape') onClose();
+     };
+     document.addEventListener('keydown', onKey);
+-    const previous = document.body.style.overflow;
+-    document.body.style.overflow = 'hidden';
+     return () => {
+       document.removeEventListener('keydown', onKey);
+-      document.body.style.overflow = previous;
+     };
+   }, [open, onClose]);
+ 
+@@ -107,7 +130,14 @@
+   return (
+     <>
+       <div className="overlay open" role="presentation" onMouseDown={onClose} />
+-      <aside className={`drawer open ${wide ? 'wide' : ''}`.trim()} role="dialog" aria-modal="true" aria-label={title}>
++      <aside
++        className={`drawer open ${wide ? 'wide' : ''}`.trim()}
++        role="dialog"
++        aria-modal="true"
++        aria-label={title}
++        ref={drawerRef}
++        tabIndex={-1}
++      >
+         <header className="drawer-head">
+           <div className="icon-wrap">
+             <Icon name={icon} />
+--- a/src/components/primitives.tsx
++++ b/src/components/primitives.tsx
+@@ -242,10 +242,12 @@
+   );
+ }
+ 
+-export function useDocumentTitle(title: string) {
+-  useEffect(() => {
+-    document.title = `${title} · Grid`;
+-  }, [title]);
++/**
++ * The standalone app owns document.title. Inside DSH the host owns it, so this
++ * stays a no-op; page titles remain visible in the in-page breadcrumb.
++ */
++export function useDocumentTitle(_title: string) {
++  // Intentionally empty: document.title belongs to DSH.
+ }
+ 
+ export function useDebouncedValue<T>(value: T, delay = 250): T {
+--- a/server/index.ts
++++ b/server/index.ts
+@@ -1,7 +1,4 @@
+ import { Hono, type Context } from 'hono';
+-import { logger } from 'hono/logger';
+-import { serve } from '@hono/node-server';
+-import { serveStatic } from '@hono/node-server/serve-static';
+ import type { ContentfulStatusCode } from 'hono/utils/http-status';
+ import {
+   createAutoproxyInstance,
+@@ -13,7 +10,6 @@
+   deleteGatewaysocksInstance,
+   deleteStunnelInstance,
+   getAutoproxyInstance,
+-  getDataFile,
+   getGatewaysocksInstance,
+   getInventory,
+   getStunnelInstance,
+@@ -24,9 +20,12 @@
+   updateStunnelInstance,
+ } from './store';
+ 
+-const app = new Hono();
+-
+-app.use('*', logger());
++/**
++ * Grid's BFF as a pure fetch handler. The DSH Host half mounts it under
++ * `/plugin-grid`; the standalone `serve()` entry and static file serving stay
++ * out of the plugin.
++ */
++export const app = new Hono();
+ 
+ async function readJson(c: { req: { json: () => Promise<unknown> } }): Promise<Record<string, unknown>> {
+   try {
+@@ -385,13 +384,6 @@
+   c.json({ code: 'not_found', message: `API 不存在：${c.req.path}` }, 404)
+ );
+ 
+-const isProduction = process.env.NODE_ENV === 'production';
+-if (isProduction) {
+-  app.use('/assets/*', serveStatic({ root: './dist' }));
+-  app.use('/favicon.ico', serveStatic({ root: './dist' }));
+-  app.get('*', serveStatic({ path: './dist/index.html' }));
+-}
+-
+ app.onError((error, c) => {
+   if (error instanceof StoreError) {
+     return c.json(
+@@ -407,20 +399,3 @@
+   console.error(error);
+   return c.json({ code: 'internal_error', message: '控制台内部错误' }, 500);
+ });
+-
+-const port = Number(process.env.PORT ?? 8787);
+-const hostname = process.env.HOST ?? '127.0.0.1';
+-
+-console.log(`[grid] data file: ${getDataFile()}`);
+-console.log(`[grid] BFF listening on http://${hostname}:${port}`);
+-
+-serve(
+-  {
+-    fetch: app.fetch,
+-    port,
+-    hostname,
+-  },
+-  (info) => {
+-    console.log(`[grid] BFF ready on http://${info.address}:${info.port}`);
+-  }
+-);
+--- a/server/store.ts
++++ b/server/store.ts
+@@ -1,6 +1,7 @@
+ import { promises as fs } from 'node:fs';
+ import path from 'node:path';
+ import net from 'node:net';
++import os from 'node:os';
+ import crypto from 'node:crypto';
+ import type {
+   AutoproxyInstance,
+@@ -21,9 +22,14 @@
+   stunnelInstances: StunnelInstance[];
+ }
+ 
++/**
++ * The standalone app keeps its inventory next to its working directory. As a
++ * DSH plugin there is no project directory, so the file lives under the DSH
++ * home and `GRID_DATA_DIR` still wins for an explicit override.
++ */
+ const DATA_DIR = process.env.GRID_DATA_DIR
+   ? path.resolve(process.env.GRID_DATA_DIR)
+-  : path.resolve('data');
++  : path.join(process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh'), 'dsh-grid');
+ const DB_FILE = path.join(DATA_DIR, 'db.json');
+ 
+ let db: Database | null = null;

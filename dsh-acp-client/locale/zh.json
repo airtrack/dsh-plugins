@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "ACP 外部 Agent",
+    "description": "把支持 ACP 协议的外部编码 Agent 配置为 DSH 会话后端，使用它自己的模型与工具卡片。",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,4 @@
+- insert:
+    - id: grid
+      name: '@local/dsh-grid'
+      config: {}

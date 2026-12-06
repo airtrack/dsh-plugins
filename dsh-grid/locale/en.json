@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Grid home console",
+    "description": "Grid's home service console inside DSH: manage devices and AutoProxy instances, rules, domain sets, hosts and GeoIP, and inspect Gatewaysocks and STunnel status from one panel. Inventory stays in the DSH data directory and is never sent to the model."
+  }
+}

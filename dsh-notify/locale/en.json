@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "macOS notifications",
+    "description": "Posts a Notification Center banner when a session finishes a turn (completed, errored, blocked, or cut off at the output limit) and when an agent stops to wait for your answer or your tool approval. Delivery uses the system osascript runner, so no binary is bundled and no accessibility grant is needed; the first banner may require allowing Script Editor under System Settings → Notifications. Turn-end banners wait out a short settle window and expect a follow-up turn to cancel them, so a burst of queued turns rings once, and delegated sub-agent sessions stay quiet unless includeSubagents is on. Every notification reports the session title, and all text is passed as arguments rather than script source."
+  }
+}

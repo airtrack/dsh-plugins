@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Grid 家庭服务控制台",
+    "description": "在 DSH 内运行 Grid 家庭服务控制台：管理设备与 AutoProxy 实例、规则、域名集、Hosts 和 GeoIP，并查看 Gatewaysocks 与 STunnel 状态。设备清单保存在 DSH 数据目录，不会进入模型上下文。"
+  }
+}

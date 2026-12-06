@@ -1,0 +1,148 @@
+/* Plugin-shell overrides layered after the scoped Grid stylesheet. */
+
+.grid-root {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  color-scheme: dark;
+  container-type: inline-size;
+}
+
+.grid-root[data-theme='light'] {
+  color-scheme: light;
+}
+
+.grid-root .app {
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.grid-root .rail {
+  position: relative;
+  top: auto;
+  height: 100%;
+}
+
+.grid-root .main {
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.grid-root .page {
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.grid-root .sprite {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+}
+
+/* The vendored sheet paints the page background with fixed pseudo-elements;
+   inside the panel they belong to the panel box, and overflow clips them. */
+.grid-root::before,
+.grid-root::after {
+  position: absolute;
+}
+
+/* Grid's overlays are viewport-fixed in the standalone app; keep them inside
+   the panel so they do not cover the DSH sidebar and header. */
+.grid-root .modal-overlay,
+.grid-root .overlay,
+.grid-root .drawer,
+.grid-root .toast-stack {
+  position: absolute;
+}
+
+.grid-root .toast-stack {
+  max-width: calc(100% - 28px);
+}
+
+.grid-root .drawer {
+  height: 100%;
+  width: min(452px, 100%);
+}
+
+.grid-root .drawer.wide {
+  width: min(528px, 100%);
+}
+
+.grid-root .modal {
+  max-height: calc(100% - 48px);
+}
+
+/* The standalone app toggles `body.nav-open`; the panel toggles it on .app. */
+.grid-root .app.nav-open .rail {
+  transform: none;
+}
+
+.grid-root .app.nav-open .overlay {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* The mobile commit locks body scroll while the rail is open; inside the panel
+   the page element is the scroll container. */
+.grid-root .app.nav-open .page {
+  overflow: hidden;
+}
+
+/* The mobile commit raises the root font size on phones; the container query
+   cannot style the container itself, so apply it to the app column. */
+@container (max-width: 700px) {
+  .grid-root .app {
+    font-size: 15px;
+  }
+}
+
+@container (max-width: 1020px) {
+  .grid-root .rail {
+    position: absolute;
+    height: 100%;
+  }
+}
+
+@supports (height: 100dvh) {
+  .grid-root .rail {
+    height: 100%;
+  }
+}
+
+.grid-root.grid-crash {
+  align-items: center;
+  justify-content: center;
+  padding: 32px;
+  background: var(--dsw-alias-bg-base, #0b0f15);
+  color: var(--dsw-alias-label-primary, #edf2f9);
+  font: 13px/1.6 var(--sans);
+}
+
+.grid-root.grid-crash > div {
+  max-width: 560px;
+  padding: 20px 22px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.12));
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-1, #11161f);
+}
+
+.grid-root.grid-crash p {
+  margin: 8px 0 0;
+  font-family: var(--mono);
+  color: var(--dsw-alias-state-error-primary, #fb7185);
+  overflow-wrap: anywhere;
+}

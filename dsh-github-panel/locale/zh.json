@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "GitHub 仓库面板",
+    "description": "在 DSH 内以 GitHub 风格浏览自己的仓库：GitHub 登录一次后重启 DSH 仍然保持，仓库以卡片列表呈现，点开后查看代码、README、议题、拉取请求与提交记录。"
+  }
+}

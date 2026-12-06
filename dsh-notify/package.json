@@ -1,0 +1,14 @@
+{
+  "name": "@local/dsh-notify",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "macOS Notification Center alerts when a session finishes a turn, errors out, or is waiting for your answer or approval",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "cordis.patch.yml", "locale/*.json", "icon.svg"],
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

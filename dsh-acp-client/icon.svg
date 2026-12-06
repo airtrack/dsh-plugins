@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="ACP agents">
+  <defs>
+    <linearGradient id="acp-bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3b6ef5"/>
+      <stop offset="1" stop-color="#1c3fae"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#acp-bg)"/>
+  <path d="M21 41V23a3 3 0 0 1 3-3h7" fill="none" stroke="#fff" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M43 23v18a3 3 0 0 1-3 3h-7" fill="none" stroke="#9fc0ff" stroke-width="3.4" stroke-linecap="round"/>
+  <circle cx="43" cy="20" r="5.2" fill="#fff"/>
+  <circle cx="21" cy="44" r="5.2" fill="#9fc0ff"/>
+  <circle cx="32" cy="32" r="2.6" fill="#fff" opacity=".92"/>
+</svg>

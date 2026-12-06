@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "ACP agents",
+    "description": "Run external ACP-compatible coding agents as DSH session backends, with their own models and tool cards.",
+    "detail": "docs/DETAIL.md"
+  }
+}

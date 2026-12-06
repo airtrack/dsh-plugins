@@ -1,0 +1,4 @@
+- insert:
+    - id: github-panel
+      name: '@local/dsh-github-panel'
+      config: {}

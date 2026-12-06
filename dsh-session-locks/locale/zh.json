@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "会话写权切换",
+    "description": "一个侧边栏面板，用来把会话写权从一端 DSH 宿主交给另一端。会话的写权是它会话目录里 session.lock 上的一把内核 flock，由打开该会话的 DSH 宿主进程持有，只有该进程退出时才会释放；桌面端和 launchd 管理的 web 端两个宿主都常驻时，一端打开过的会话在另一端只能读历史，发送时报 session/writer-held。打开侧边栏面板「会话写权切换」，使用其中两个手动操作。「关闭桌面端 DSH」执行 osascript 正常退出 DeepSeek Harness，桌面宿主释放它持有的全部会话锁。「重启 web 端 DSH」执行 launchctl kickstart -k gui/<uid>/dsh：launchd 先发 SIGTERM，DSH 按正常停止流程退出 0，KeepAlive 随即把它拉起，通常几秒内恢复。两个操作都会中断目标宿主上所有正在运行的会话和 Turn，不只你要切换的那个会话。如果 macOS 拒绝自动化授权，面板会提供一个备用操作：对 lsof 查到、正持有 session.lock 的桌面端宿主进程发送 SIGTERM。切换完成后请关闭或离开另一端的页面：它重连后会再次 follow 该会话，把锁抢回去。被重启的一端需要刷新页面。面板用 lsof 显示当前锁持有者与两端宿主状态，并每隔几秒刷新一次。插件只在 macOS 上工作，不需要网络访问，需要同时安装到 desktop 和 web 两个 profile。"
+  }
+}

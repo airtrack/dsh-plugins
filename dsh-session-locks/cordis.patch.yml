@@ -1,0 +1,19 @@
+- insert:
+    - id: session-locks
+      name: '@local/dsh-session-locks'
+      config:
+        # macOS application that runs the desktop host. `quit app` targets this
+        # display name, and the bundle under `desktopAppPath` is how the panel
+        # decides whether the desktop end is installed.
+        desktopAppName: DeepSeek Harness
+        desktopAppPath: /Applications/DeepSeek Harness.app
+        # launchd agent that supervises the web host (KeepAlive=true).
+        launchdLabel: dsh
+        # Session corpus shared by both hosts. Omit to use <DSH_HOME>/sessions.
+        # sessionRoot: /Users/you/.dsh/sessions
+        # How long a quit/restart action waits for the kernel to drop the locks.
+        quitTimeoutMs: 15000
+        restartTimeoutMs: 25000
+        execTimeoutMs: 15000
+        # The first osascript quit can wait behind the macOS automation prompt.
+        automationTimeoutMs: 60000

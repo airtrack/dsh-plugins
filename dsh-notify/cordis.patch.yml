@@ -1,0 +1,32 @@
+- insert:
+    - id: notify
+      name: '@local/dsh-notify'
+      config:
+        # Master switch. false leaves the row installed but registers nothing.
+        enabled: true
+        # Notification Center sound name; an empty string means silent.
+        sound: Glass
+        # zh | en — language of the banner title and body.
+        locale: zh
+        # osascript | terminal-notifier. terminal-notifier adds click-through but
+        # must be installed and authorized by the user first.
+        backend: osascript
+        # Path of the system AppleScript runner used by the osascript backend.
+        osascript: /usr/bin/osascript
+        # Path of the terminal-notifier executable used by that backend.
+        notifier: terminal-notifier
+        # Which moments notify: turn-end (finished / errored / blocked / output
+        # limit), question (waiting for an answer), approval (waiting for a
+        # tool decision). Unknown entries are ignored.
+        notifyOn:
+          - turn-end
+          - question
+          - approval
+        # Also announce delegated sub-agent sessions; off keeps them quiet.
+        includeSubagents: false
+        # Only notify when DSH is not the frontmost application.
+        onlyWhenAway: false
+        # Quiet window after turn/end; a turn/start inside it cancels the banner.
+        settleMs: 2500
+        # Duplicate suppression per session, in milliseconds.
+        minIntervalMs: 1500

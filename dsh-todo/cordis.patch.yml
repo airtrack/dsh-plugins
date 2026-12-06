@@ -1,0 +1,9 @@
+- insert:
+    - id: todo
+      name: '@local/dsh-todo'
+      config:
+        # How long the session-activity aggregation is reused before it is
+        # rebuilt from sessions.list() + sessionQuery.listSessions().
+        activityCacheMs: 30000
+        # dataDir is optional; when omitted the plugin stores its single
+        # todos.json under <DSH_HOME>/todo, i.e. ~/.dsh/todo by default.

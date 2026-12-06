@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "GitHub Repositories",
+    "description": "A GitHub-style workspace for your own repositories: sign in to GitHub once and the login survives DSH restarts, browse repository cards, then open a repository's code, README, issues, pull requests, and commits."
+  }
+}

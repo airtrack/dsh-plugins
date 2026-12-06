@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Workspace todos",
+    "description": "Keeps a todo list per workspace directory. A sidebar page ranks workspaces by activity and shows each list, the session header opens the current workspace's list in the right sidebar, and both carry live pending counts. Lists persist under DSH_HOME."
+  }
+}
