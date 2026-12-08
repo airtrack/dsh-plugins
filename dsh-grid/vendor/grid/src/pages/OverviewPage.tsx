@@ -416,6 +416,10 @@ export function OverviewPage() {
                   在线
                 </span>
                 <span>
+                  <span className="dot warning" />
+                  异常 / 降级
+                </span>
+                <span>
                   <span className="dot danger" />
                   不可达
                 </span>
@@ -1025,6 +1029,18 @@ export function OverviewPage() {
                                     : `${stunnelRoleLabel(meta.role)} · tlstcp + ${meta.config.quic.server_type}`
                                   : '—'}
                               </span>
+                              {meta?.role === 'client' && meta.config.tunnel_type === 'hybrid' ? (
+                                <div
+                                  className="faint mono"
+                                  style={{ fontSize: 9.5, marginTop: 1 }}
+                                >
+                                  {status?.role === 'client' && status.hybrid
+                                    ? `当前 ${status.hybrid.active_transport} · 主用 ${status.hybrid.quic_backend}`
+                                    : meta.config.hybrid
+                                      ? `主用 ${meta.config.hybrid.quic_backend} / tlstcp`
+                                      : null}
+                                </div>
+                              ) : null}
                             </td>
                             <td data-label="活跃连接">
                               <span className="mono-small">

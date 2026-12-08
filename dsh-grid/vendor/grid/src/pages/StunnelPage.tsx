@@ -153,7 +153,7 @@ export function StunnelPage() {
         <PageHead
           eyebrow="服务"
           title="STunnel"
-          intro="基于 QUIC / TLS-TCP 的加密代理隧道；支持接入 client 与 server 实例的只读状态。"
+          intro="基于 QUIC / TLS-TCP / Hybrid 的加密代理隧道；支持接入 client 与 server 实例的只读状态。"
           actions={
             devices.length === 0 ? (
               <Link className="btn primary" to="/devices">
@@ -262,7 +262,14 @@ export function StunnelPage() {
               <span className="meta-chip">{selected.endpoint}</span>
               {meta?.role === 'client' ? (
                 <>
-                  <span className="meta-chip">{meta.config.tunnel_type}</span>
+                  <span className="meta-chip">
+                    {meta.config.tunnel_type === 'hybrid' && meta.config.hybrid
+                      ? `hybrid (${meta.config.hybrid.quic_backend})`
+                      : meta.config.tunnel_type}
+                  </span>
+                  {status?.role === 'client' && status.hybrid ? (
+                    <span className="meta-chip">当前传输 {status.hybrid.active_transport}</span>
+                  ) : null}
                   <span className="meta-chip">SOCKS5 {meta.config.socks5_listen}</span>
                   <span className="meta-chip">HTTP {meta.config.http_listen}</span>
                   <span className="meta-chip">目标 {meta.config.server_addr}</span>

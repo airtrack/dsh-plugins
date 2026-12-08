@@ -12,7 +12,10 @@ process instead of a separate server.
 3. Add an AutoProxy instance (device + Admin API port), Gatewaysocks instances
    (one per process, `--netstat` port), and STunnel instances (`[admin]` port).
 4. Manage AutoProxy rules, domain sets, hosts and GeoIP from the AutoProxy page.
-   Gatewaysocks and STunnel pages are read-only.
+   Gatewaysocks and STunnel pages are read-only. For `hybrid` STunnel clients the
+   overview also shows the QUIC / TLS-TCP failover state, the background QUIC
+   recovery probe, the reverse-proxy transport policy, and the switch thresholds
+   reported by `/status` and `/meta`.
 
 The panel follows DSH's light/dark theme and keeps Grid's own navigation rail.
 Grid's interface copy is Chinese by design.

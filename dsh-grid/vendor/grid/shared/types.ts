@@ -338,9 +338,11 @@ export interface GatewaysocksNetstat {
 }
 
 export type StunnelRole = 'client' | 'server';
-export type StunnelTunnelType = 'tlstcp' | 'quic' | 's2n-quic';
+export type StunnelTunnelType = 'tlstcp' | 'quic' | 's2n-quic' | 'hybrid';
 export type StunnelQuicBackend = 'quic' | 's2n-quic';
 export type StunnelCongestionControl = 'bbr' | 'fixed';
+export type StunnelHybridReversePolicy = 'tlstcp' | 'follow';
+export type StunnelHybridState = 'quic_primary' | 'fallback' | 'probation';
 
 export interface StunnelBuildInfo {
   pkg_version: string;
@@ -349,10 +351,25 @@ export interface StunnelBuildInfo {
   build_time: string;
 }
 
+export interface StunnelTlsTcpConfig {
+  reverse_pool_size: number;
+}
+
 export interface StunnelQuicConfig {
   cc: StunnelCongestionControl;
   loss_threshold: number;
   fixed_bandwidth: number;
+}
+
+export interface StunnelHybridConfig {
+  quic_backend: StunnelQuicBackend;
+  disconnect_window_secs: number;
+  disconnect_threshold: number;
+  stable_duration_secs: number;
+  probation_duration_secs: number;
+  max_stable_duration_secs?: number;
+  probe_interval_secs: number;
+  reverse_policy: StunnelHybridReversePolicy;
 }
 
 export interface StunnelServerQuicConfig extends StunnelQuicConfig {
@@ -370,7 +387,9 @@ export interface StunnelClientConfigMeta {
   server_addr: string;
   server_name: string;
   tunnel_type: StunnelTunnelType;
+  tlstcp?: StunnelTlsTcpConfig;
   quic: StunnelQuicConfig | null;
+  hybrid?: StunnelHybridConfig;
   reverse_proxy: StunnelReverseProxyConfig[];
 }
 
@@ -429,6 +448,22 @@ export interface StunnelQuicConnectionSnapshot {
   last_error_at: string | null;
 }
 
+export interface StunnelHybridStatusSnapshot {
+  state: StunnelHybridState;
+  quic_backend: StunnelQuicBackend | string;
+  active_transport: 'tlstcp' | StunnelQuicBackend | string;
+  reverse_policy: StunnelHybridReversePolicy;
+  reverse_transport: 'tlstcp' | StunnelQuicBackend | string;
+  recent_disconnects: number;
+  disconnect_threshold: number;
+  fallback_since: string | null;
+  fallback_duration_secs: number | null;
+  probe_stable_secs: number | null;
+  target_stable_secs: number;
+  fallback_count: number;
+  recovery_count: number;
+}
+
 export interface StunnelProxyCounts {
   http: number;
   socks5: number;
@@ -472,6 +507,7 @@ export interface StunnelTotalsSnapshot {
   reverse_registrations: StunnelOutcomeCounts;
 }
 
+/** Kept `'unsupported'` for backward compatibility with older stunnel versions. */
 export type StunnelReverseEntryState = 'pending' | 'bound' | 'failed' | 'unsupported';
 
 export interface StunnelClientReverseEntry {
@@ -506,6 +542,7 @@ export type StunnelStatus =
       started_at: string;
       uptime_secs: number;
       quic_connection?: StunnelQuicConnectionSnapshot;
+      hybrid?: StunnelHybridStatusSnapshot;
       active_connections: StunnelActiveConnectionsSnapshot;
       totals: StunnelTotalsSnapshot;
       reverse_proxy: StunnelClientReverseSnapshot;

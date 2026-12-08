@@ -1,9 +1,14 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { Icon } from '../../components/Icon';
 import { EmptyState, ErrorState, Spinner } from '../../components/primitives';
-import { qk, useStunnelStatus } from '../../lib/queries';
+import { qk, useStunnelMeta, useStunnelStatus } from '../../lib/queries';
 import { errorMessage, formatDate } from '../../lib/format';
-import { reverseStateLabel, stunnelErrorText } from '../../lib/stunnel';
+import {
+  hybridReversePolicyLabel,
+  reverseStateLabel,
+  stunnelErrorText,
+  stunnelTunnelLabel,
+} from '../../lib/stunnel';
 
 interface Props {
   instanceId: string;
@@ -17,6 +22,7 @@ function reverseBadgeClass(state: 'pending' | 'bound' | 'failed' | 'unsupported'
 
 export function ReverseProxyTab({ instanceId }: Props) {
   const queryClient = useQueryClient();
+  const metaQuery = useStunnelMeta(instanceId);
   const statusQuery = useStunnelStatus(instanceId);
 
   if (statusQuery.isLoading) {
@@ -37,6 +43,7 @@ export function ReverseProxyTab({ instanceId }: Props) {
     );
   }
 
+  const meta = metaQuery.data;
   const status = statusQuery.data;
   if (!status) return null;
 
@@ -44,14 +51,28 @@ export function ReverseProxyTab({ instanceId }: Props) {
 
   if (status.role === 'client') {
     const { supported, note, entries } = status.reverse_proxy;
+    const hybrid = status.hybrid;
+    const tlstcpConfig = meta?.role === 'client' ? meta.config.tlstcp : undefined;
+    const summaryParts = [
+      `共 ${entries.length} 条`,
+      hybrid
+        ? `策略 ${hybridReversePolicyLabel(hybrid.reverse_policy)}（当前 ${stunnelTunnelLabel(hybrid.reverse_transport)}）`
+        : null,
+      tlstcpConfig
+        ? `TLS-TCP 预热池 ${tlstcpConfig.reverse_pool_size > 0 ? `${tlstcpConfig.reverse_pool_size} 条` : '已禁用'}`
+        : null,
+      `累计注册成功 ${regStats.ok.toLocaleString('en-US')} 次，失败 ${regStats.error.toLocaleString('en-US')} 次`,
+    ].filter(Boolean);
+
     return (
       <>
         {!supported && note ? (
           <div className="banner warn">
             <Icon name="alert" />
             <span className="banner-text">
-              当前隧道模式不支持反向代理（{note}）。如需启用，请将 <span className="mono">tunnel_type</span>{' '}
-              切换为 <span className="mono">s2n-quic</span> 或 <span className="mono">quic</span>。
+              当前实例版本或隧道模式不支持反向代理（{note}）。请升级 STunnel，或将{' '}
+              <span className="mono">tunnel_type</span> 切换为 <span className="mono">s2n-quic</span>、
+              <span className="mono">quic</span> 或 <span className="mono">hybrid</span>。
             </span>
           </div>
         ) : null}
@@ -70,10 +91,7 @@ export function ReverseProxyTab({ instanceId }: Props) {
                   <Icon name="route" />
                   客户端反向代理注册状态
                 </div>
-                <div className="panel-sub">
-                  共 {entries.length} 条 · 累计注册成功 {regStats.ok.toLocaleString('en-US')} 次，失败{' '}
-                  {regStats.error.toLocaleString('en-US')} 次
-                </div>
+                <div className="panel-sub">{summaryParts.join(' · ')}</div>
               </div>
             </div>
             <div className="table-scroll" style={{ marginTop: 12 }}>
@@ -127,7 +145,7 @@ export function ReverseProxyTab({ instanceId }: Props) {
       <EmptyState
         icon="route"
         title="当前没有活跃的反向代理监听"
-        description={`服务端累计处理反向注册成功 ${regStats.ok.toLocaleString('en-US')} 次、失败 ${regStats.error.toLocaleString('en-US')} 次；当有 QUIC 客户端注册 reverse_proxy 时会显示在这里。`}
+        description={`服务端累计处理反向注册成功 ${regStats.ok.toLocaleString('en-US')} 次、失败 ${regStats.error.toLocaleString('en-US')} 次；当有客户端注册 reverse_proxy 时会显示在这里。`}
       />
     );
   }

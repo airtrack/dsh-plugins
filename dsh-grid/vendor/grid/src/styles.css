@@ -612,6 +612,7 @@ h1 {
 .dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--faint); display: inline-block; }
 .dot.healthy { background: var(--green); box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.14), 0 0 8px rgba(52, 211, 153, 0.45); }
 .dot.warning { background: var(--amber); box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.14); }
+.dot.info { background: var(--blue); box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.14); }
 .dot.danger { background: var(--red); box-shadow: 0 0 0 3px rgba(251, 113, 133, 0.14), 0 0 8px rgba(251, 113, 133, 0.35); }
 .pulse-dot { animation: soft-pulse 2.6s ease-out infinite; }
 @keyframes soft-pulse {
@@ -643,6 +644,11 @@ h1 {
   border-color: rgba(251, 191, 36, 0.26);
   background: rgba(251, 191, 36, 0.1);
 }
+.pill.info {
+  color: #bfdbfe;
+  border-color: rgba(96, 165, 250, 0.26);
+  background: rgba(96, 165, 250, 0.1);
+}
 .pill.danger {
   color: #ffb3bd;
   border-color: rgba(251, 113, 133, 0.25);
@@ -650,6 +656,36 @@ h1 {
 }
 .pill.danger .dot { box-shadow: none; }
 .pill.unknown { color: var(--faint); }
+
+.hybrid-probe {
+  margin: 4px 0 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(251, 191, 36, 0.2);
+  background: rgba(251, 191, 36, 0.055);
+}
+.hybrid-probe-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 8px;
+}
+.hybrid-probe-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.hybrid-probe-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--amber), var(--green));
+  transition: width 0.35s ease;
+}
 
 .badge {
   display: inline-flex;
@@ -1935,7 +1971,10 @@ html[data-theme="light"] .kv-value { color: #334155; }
 html[data-theme="light"] .pill { background: #f8fafc; border-color: var(--line); color: var(--muted); }
 html[data-theme="light"] .pill.healthy { color: #0b7a56; border-color: rgba(13, 159, 112, 0.24); background: rgba(13, 159, 112, 0.08); }
 html[data-theme="light"] .pill.warning { color: #a16207; border-color: rgba(183, 121, 6, 0.26); background: rgba(183, 121, 6, 0.08); }
+html[data-theme="light"] .pill.info { color: #1d4ed8; border-color: rgba(37, 99, 235, 0.24); background: rgba(37, 99, 235, 0.08); }
 html[data-theme="light"] .pill.danger { color: #b4233b; border-color: rgba(217, 45, 75, 0.24); background: rgba(217, 45, 75, 0.075); }
+html[data-theme="light"] .hybrid-probe { background: #fffbf0; border-color: rgba(183, 121, 6, 0.22); }
+html[data-theme="light"] .hybrid-probe-bar { background: rgba(15, 23, 42, 0.08); }
 html[data-theme="light"] .meta-chip { background: #f8fafc; border-color: var(--line); color: var(--muted); }
 html[data-theme="light"] .svc-icon-lg { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7), 0 6px 16px -6px rgba(15, 23, 42, 0.14); }
 html[data-theme="light"] .instance-switch { background: var(--surface-2); border-color: var(--line); }

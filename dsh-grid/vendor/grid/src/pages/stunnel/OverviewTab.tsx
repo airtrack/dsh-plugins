@@ -4,6 +4,10 @@ import { Button, CopyButton, ErrorState, Kv, Spinner } from '../../components/pr
 import { qk, useStunnelMeta, useStunnelStatus } from '../../lib/queries';
 import { errorMessage, formatBytes, formatDate, formatUptime } from '../../lib/format';
 import {
+  formatDuration,
+  hybridPillTone,
+  hybridReversePolicyLabel,
+  hybridStateLabel,
   quicStateLabel,
   stunnelCcLabel,
   stunnelErrorText,
@@ -49,6 +53,8 @@ export function OverviewTab({ instanceId, onNavigateTab }: Props) {
   const meta = metaQuery.data;
   const status = statusQuery.data;
   const quicConn = status?.role === 'client' ? status.quic_connection : undefined;
+  const hybrid = status?.role === 'client' ? status.hybrid : undefined;
+  const hybridConfig = meta?.role === 'client' ? meta.config.hybrid : undefined;
   const udp = status?.totals.udp;
   const totalUdpBytes = udp ? udp.up_bytes + udp.down_bytes : 0;
   const reverseCount = stunnelReverseCount(status, meta);
@@ -62,7 +68,22 @@ export function OverviewTab({ instanceId, onNavigateTab }: Props) {
   let statOneNote = '正在读取 /status';
   if (status && meta) {
     if (meta.role === 'client') {
-      if (quicConn) {
+      if (hybrid) {
+        statOneLabel = '混合模式';
+        statOneValue = hybridStateLabel(hybrid.state);
+        if (hybrid.state === 'fallback') {
+          statOneNote =
+            hybrid.probe_stable_secs !== null
+              ? `当前走 tlstcp · 探测稳定 ${formatDuration(hybrid.probe_stable_secs)} / ${formatDuration(hybrid.target_stable_secs)}`
+              : `当前走 tlstcp · 已降级 ${formatDuration(hybrid.fallback_duration_secs ?? 0)}`;
+        } else if (hybrid.state === 'probation') {
+          statOneNote = `当前走 ${hybrid.active_transport} · 观察稳定性`;
+        } else if (hybrid.active_transport === 'tlstcp') {
+          statOneNote = 'QUIC 未就绪 · 新连接暂走 tlstcp';
+        } else {
+          statOneNote = `当前走 ${hybrid.active_transport} · 窗口内断连 ${hybrid.recent_disconnects}/${hybrid.disconnect_threshold}`;
+        }
+      } else if (quicConn) {
         statOneValue = quicStateLabel(quicConn.state);
         statOneNote = quicConn.connected
           ? `已持续 ${formatUptime(quicConn.connected_duration_secs ?? 0)}`
@@ -81,9 +102,23 @@ export function OverviewTab({ instanceId, onNavigateTab }: Props) {
       statOneNote = `tlstcp + ${meta.config.quic.server_type} · 已运行 ${formatUptime(status.uptime_secs)}`;
     }
   } else if (status) {
-    statOneValue = stunnelRoleLabel(status.role);
+    statOneValue = hybrid ? hybridStateLabel(hybrid.state) : stunnelRoleLabel(status.role);
     statOneNote = `已运行 ${formatUptime(status.uptime_secs)}`;
   }
+
+  const probePercent =
+    hybrid && hybrid.probe_stable_secs !== null
+      ? Math.min(
+          100,
+          Math.round((hybrid.probe_stable_secs / Math.max(1, hybrid.target_stable_secs)) * 100)
+        )
+      : 0;
+  const hybridTone = hybrid ? hybridPillTone(hybrid) : 'healthy';
+  const hybridPillLabel = hybrid
+    ? hybrid.state === 'quic_primary' && hybrid.active_transport === 'tlstcp'
+      ? '暂走 TLS-TCP'
+      : hybridStateLabel(hybrid.state)
+    : '';
 
   return (
     <>
@@ -173,7 +208,36 @@ export function OverviewTab({ instanceId, onNavigateTab }: Props) {
         </div>
       ) : null}
 
-      {quicConn && !quicConn.connected ? (
+      {hybrid?.state === 'fallback' ? (
+        <div className="banner warn mt-12">
+          <Icon name="alert" />
+          <span className="banner-text">
+            {hybrid.probe_stable_secs !== null
+              ? `混合模式已降级至 TLS-TCP（已持续 ${formatDuration(hybrid.fallback_duration_secs ?? 0)}），后台 QUIC 探测已连接，正在验证稳定性（${formatDuration(hybrid.probe_stable_secs)} / ${formatDuration(hybrid.target_stable_secs)}）。`
+              : `混合模式已降级至 TLS-TCP（已持续 ${formatDuration(hybrid.fallback_duration_secs ?? 0)}），后台持续探测 ${stunnelTunnelLabel(hybrid.quic_backend)} 恢复状态${quicConn?.last_error ? `；最近错误：${quicConn.last_error}` : ''}。`}
+          </span>
+        </div>
+      ) : hybrid?.state === 'probation' ? (
+        <div className="banner info mt-12">
+          <Icon name="info" />
+          <span className="banner-text">
+            混合模式已切回 {stunnelTunnelLabel(hybrid.active_transport)}，正在观察期
+            {hybridConfig && hybridConfig.probation_duration_secs > 0
+              ? `（${formatDuration(hybridConfig.probation_duration_secs)}）`
+              : ''}
+            验证实际负载稳定性；期间若断连将立即回退并加倍恢复阈值。
+          </span>
+        </div>
+      ) : hybrid && quicConn && !quicConn.connected ? (
+        <div className="banner warn mt-12">
+          <Icon name="alert" />
+          <span className="banner-text">
+            QUIC 主连接当前{quicStateLabel(quicConn.state)}，新代理连接暂走 TLS-TCP（窗口内断连{' '}
+            {hybrid.recent_disconnects}/{hybrid.disconnect_threshold}）
+            {quicConn.last_error ? `：${quicConn.last_error}` : ''}。
+          </span>
+        </div>
+      ) : !hybrid && quicConn && !quicConn.connected ? (
         <div className="banner warn mt-12">
           <Icon name="alert" />
           <span className="banner-text">
@@ -185,6 +249,71 @@ export function OverviewTab({ instanceId, onNavigateTab }: Props) {
 
       <div className="two-col mt-16">
         <div className="stack">
+          {hybrid ? (
+            <section className="card card-pad">
+              <div className="panel-head" style={{ padding: 0, marginBottom: 10 }}>
+                <div>
+                  <div className="panel-title">
+                    <Icon name="shield" />
+                    混合模式与故障切换
+                  </div>
+                  <div className="panel-sub">来自 /status，追踪 QUIC / TLS-TCP 自动降级与恢复</div>
+                </div>
+                <span className={`pill ${hybridTone}`}>
+                  <span className={`dot ${hybridTone}`} />
+                  {hybridPillLabel}
+                </span>
+              </div>
+              {hybrid.state === 'fallback' ? (
+                <div className="hybrid-probe">
+                  <div className="hybrid-probe-head">
+                    <span>后台 QUIC 恢复探测</span>
+                    <span className="mono-small">
+                      {hybrid.probe_stable_secs !== null
+                        ? `${formatDuration(hybrid.probe_stable_secs)} / ${formatDuration(hybrid.target_stable_secs)}（${probePercent}%）`
+                        : `等待探测连接建立（目标 ${formatDuration(hybrid.target_stable_secs)}）`}
+                    </span>
+                  </div>
+                  <div
+                    className="hybrid-probe-bar"
+                    role="progressbar"
+                    aria-label="后台 QUIC 恢复探测进度"
+                    aria-valuenow={probePercent}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                  >
+                    <div className="hybrid-probe-fill" style={{ width: `${probePercent}%` }} />
+                  </div>
+                </div>
+              ) : null}
+              <Kv label="当前状态" value={hybridStateLabel(hybrid.state)} />
+              <Kv label="当前转发传输" value={stunnelTunnelLabel(hybrid.active_transport)} />
+              <Kv label="主用 QUIC 后端" value={stunnelTunnelLabel(hybrid.quic_backend)} />
+              <Kv
+                label="反代传输"
+                value={`${stunnelTunnelLabel(hybrid.reverse_transport)}（${hybridReversePolicyLabel(hybrid.reverse_policy)}）`}
+              />
+              <Kv
+                label="窗口内断连"
+                value={`${hybrid.recent_disconnects} / ${hybrid.disconnect_threshold}${hybridConfig ? `（窗口 ${formatDuration(hybridConfig.disconnect_window_secs)}）` : ''}`}
+              />
+              {hybrid.fallback_since ? (
+                <Kv label="降级开始时间" value={formatDate(hybrid.fallback_since)} />
+              ) : null}
+              {hybrid.fallback_duration_secs !== null ? (
+                <Kv label="已降级时长" value={formatDuration(hybrid.fallback_duration_secs)} />
+              ) : null}
+              <Kv
+                label="目标稳定时长"
+                value={`${formatDuration(hybrid.target_stable_secs)}${hybridConfig && hybrid.target_stable_secs > hybridConfig.stable_duration_secs ? `（已退避，基础 ${formatDuration(hybridConfig.stable_duration_secs)}）` : ''}`}
+              />
+              <Kv
+                label="累计切换"
+                value={`降级 ${hybrid.fallback_count.toLocaleString('en-US')} 次 · 恢复 ${hybrid.recovery_count.toLocaleString('en-US')} 次`}
+              />
+            </section>
+          ) : null}
+
           {quicConn ? (
             <section className="card card-pad">
               <div className="panel-head" style={{ padding: 0, marginBottom: 10 }}>
@@ -193,7 +322,13 @@ export function OverviewTab({ instanceId, onNavigateTab }: Props) {
                     <Icon name="zap" />
                     QUIC 长连接
                   </div>
-                  <div className="panel-sub">来自 /status，实时追踪主连接生命周期</div>
+                  <div className="panel-sub">
+                    {hybrid?.state === 'fallback'
+                      ? '来自 /status，降级期间追踪后台 QUIC 探测连接'
+                      : hybrid
+                        ? '来自 /status，追踪混合模式下的 QUIC 通道连接'
+                        : '来自 /status，实时追踪主连接生命周期'}
+                  </div>
                 </div>
                 <span className={`pill ${quicConn.connected ? 'healthy' : 'warning'}`}>
                   <span className={`dot ${quicConn.connected ? 'healthy' : 'warning'}`} />
@@ -293,9 +428,15 @@ export function OverviewTab({ instanceId, onNavigateTab }: Props) {
                   </div>
                   <div className="quick-sub">
                     {reverseCount !== undefined
-                      ? failedReverseCount > 0
-                        ? `共 ${reverseCount} 条 · ${failedReverseCount} 条绑定失败`
-                        : `共 ${reverseCount} 条`
+                      ? [
+                          `共 ${reverseCount} 条`,
+                          failedReverseCount > 0 ? `${failedReverseCount} 条绑定失败` : null,
+                          hybrid
+                            ? `当前走 ${stunnelTunnelLabel(hybrid.reverse_transport)}（${hybridReversePolicyLabel(hybrid.reverse_policy)}）`
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')
                       : '查看详细列表'}
                   </div>
                 </span>
@@ -341,6 +482,16 @@ export function OverviewTab({ instanceId, onNavigateTab }: Props) {
                       copy={meta.config.server_addr}
                     />
                     <Kv label="SNI 名称" value={meta.config.server_name} />
+                    {meta.config.tlstcp ? (
+                      <Kv
+                        label="TLS-TCP 反代池"
+                        value={
+                          meta.config.tlstcp.reverse_pool_size > 0
+                            ? `${meta.config.tlstcp.reverse_pool_size} 条预热连接`
+                            : '已禁用（0）'
+                        }
+                      />
+                    ) : null}
                     {meta.config.quic ? (
                       <>
                         <Kv
@@ -399,6 +550,47 @@ export function OverviewTab({ instanceId, onNavigateTab }: Props) {
               <div className="help-text">暂时无法读取 /meta 数据。</div>
             )}
           </section>
+
+          {hybridConfig ? (
+            <section className="card card-pad">
+              <div className="panel-head" style={{ padding: 0, marginBottom: 10 }}>
+                <div>
+                  <div className="panel-title">
+                    <Icon name="settings" />
+                    混合模式策略
+                  </div>
+                  <div className="panel-sub">来自 /meta，故障切换与恢复探测阈值</div>
+                </div>
+              </div>
+              <Kv label="QUIC 后端" value={stunnelTunnelLabel(hybridConfig.quic_backend)} />
+              <Kv
+                label="降级判定"
+                value={`${formatDuration(hybridConfig.disconnect_window_secs)} 内断连 ${hybridConfig.disconnect_threshold} 次`}
+              />
+              <Kv
+                label="稳定恢复时长"
+                value={formatDuration(hybridConfig.stable_duration_secs)}
+              />
+              <Kv
+                label="退避上限"
+                value={
+                  hybridConfig.max_stable_duration_secs !== undefined
+                    ? formatDuration(hybridConfig.max_stable_duration_secs)
+                    : '—'
+                }
+              />
+              <Kv
+                label="恢复观察期"
+                value={
+                  hybridConfig.probation_duration_secs > 0
+                    ? formatDuration(hybridConfig.probation_duration_secs)
+                    : '已禁用（直接恢复主用）'
+                }
+              />
+              <Kv label="探测间隔" value={formatDuration(hybridConfig.probe_interval_secs)} />
+              <Kv label="反代策略" value={hybridReversePolicyLabel(hybridConfig.reverse_policy)} />
+            </section>
+          ) : null}
 
           <section className="card card-pad">
             <div className="panel-head" style={{ padding: 0, marginBottom: 10 }}>
