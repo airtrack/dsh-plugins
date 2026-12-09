@@ -1,0 +1,332 @@
+diff -ruN a/src/App.tsx b/src/App.tsx
+--- a/src/App.tsx	2026-12-09 23:07:54
++++ b/src/App.tsx	2026-12-09 23:07:54
+@@ -11,14 +11,23 @@
+ } from './components/Icons';
+ import { MediaInfoModal } from './components/MediaInfoModal';
+ import { VideoPlayer } from './components/VideoPlayer';
+-import { useTheme } from './hooks/useTheme';
+ import { inspectBrowserCodecMatrix, type BrowserCodecMatrix } from './player/capabilities';
+ import type { PlaybackPlan } from './player/strategy';
+ import type { ProbeResponse, PublicRoot, ServerCapabilities, ShortcutItem } from './types/api';
+-import { parseHashRoute, serializeHashRoute, type HashRouteState } from './utils/format';
++import type { ThemeController } from './hooks/useTheme';
++import type { HashRouteState } from './utils/format';
+ 
+-export function App() {
+-  const [route, setRoute] = useState<HashRouteState>(() => parseHashRoute(window.location.hash));
++/**
++ * DSH renders mplayer in a panel, not at the top of its own document, so the
++ * route lives in component state instead of `window.location.hash`: the host
++ * page owns the URL and its Back/Forward history.
++ */
++export function App({ theme }: { theme: ThemeController }) {
++  const [route, setRoute] = useState<HashRouteState>({
++    view: 'browser',
++    root: 'home',
++    dir: '',
++  });
+   const [roots, setRoots] = useState<PublicRoot[]>([]);
+   const [shortcuts, setShortcuts] = useState<ShortcutItem[]>([]);
+   const [rootsReload, setRootsReload] = useState(0);
+@@ -31,29 +40,10 @@
+   const [activePlan, setActivePlan] = useState<PlaybackPlan | null>(null);
+   const [infoOpen, setInfoOpen] = useState(false);
+ 
+-  const theme = useTheme();
+-
+-  // Sync route changes with browser history hash (enables Back/Forward & swipe-back on mobile)
+-  const updateRoute = useCallback((next: HashRouteState, replace = false) => {
++  const updateRoute = useCallback((next: HashRouteState) => {
+     setRoute(next);
+-    const nextHash = serializeHashRoute(next);
+-    if (window.location.hash !== nextHash) {
+-      if (replace) {
+-        window.history.replaceState(null, '', nextHash);
+-      } else {
+-        window.location.hash = nextHash;
+-      }
+-    }
+   }, []);
+ 
+-  useEffect(() => {
+-    const onHashChange = () => {
+-      setRoute(parseHashRoute(window.location.hash));
+-    };
+-    window.addEventListener('hashchange', onHashChange);
+-    return () => window.removeEventListener('hashchange', onHashChange);
+-  }, []);
+-
+   // Load roots & mounted drives
+   useEffect(() => {
+     const controller = new AbortController();
+@@ -166,6 +156,19 @@
+     [],
+   );
+ 
++  // The dialog lives outside the fullscreen stage, so leave fullscreen first;
++  // wait for the exit so the dialog cannot mount behind a still-fullscreen stage.
++  const openInfo = useCallback(async () => {
++    if (document.fullscreenElement) {
++      try {
++        await document.exitFullscreen();
++      } catch {
++        // The browser already left fullscreen; nothing to unwind.
++      }
++    }
++    setInfoOpen(true);
++  }, []);
++
+   const activePlayingKey = route.file ? `${route.root}::${route.file}` : undefined;
+   const isPlayerView = route.view === 'player' && Boolean(route.file);
+ 
+@@ -264,7 +267,7 @@
+           <button
+             type="button"
+             className="header-action-btn"
+-            onClick={() => setInfoOpen(true)}
++            onClick={openInfo}
+             title="编解码与媒体信息"
+           >
+             <InfoIcon size={16} />
+@@ -280,7 +283,7 @@
+             filePath={route.file}
+             onSelectVideo={(r, f) => handleSelectVideo(r, f)}
+             onBackToBrowser={handleBackToBrowser}
+-            onOpenInfo={() => setInfoOpen(true)}
++            onOpenInfo={openInfo}
+             onProbeChange={handleProbeChange}
+           />
+         ) : (
+diff -ruN a/src/api/client.ts b/src/api/client.ts
+--- a/src/api/client.ts	2026-12-09 23:07:54
++++ b/src/api/client.ts	2026-12-09 23:07:54
+@@ -5,6 +5,17 @@
+   ServerCapabilities,
+ } from '../types/api';
+ 
++/**
++ * The DSH Host half mounts mplayer's API under this prefix. The vendored app
++ * still asks for relative `api/...` URLs, so every request passes through
++ * `apiUrl()` before it reaches the browser.
++ */
++export const API_PREFIX = '/plugin-mplayer';
++
++function apiUrl(path: string): string {
++  return `${API_PREFIX}/${path.replace(/^\/+/, '')}`;
++}
++
+ export class ApiError extends Error {
+   readonly status: number;
+   readonly code: string;
+@@ -18,7 +29,7 @@
+ }
+ 
+ async function fetchJson<T>(relativePath: string, signal?: AbortSignal): Promise<T> {
+-  const res = await fetch(relativePath, {
++  const res = await fetch(apiUrl(relativePath), {
+     headers: { Accept: 'application/json' },
+     signal,
+   });
+@@ -86,12 +97,12 @@
+   if (compat === 'hvc1') {
+     qs.set('compat', 'hvc1');
+   }
+-  return `api/stream?${qs.toString()}`;
++  return apiUrl(`api/stream?${qs.toString()}`);
+ }
+ 
+ export function buildSubtitleUrl(root: string, filePath: string): string {
+   const qs = new URLSearchParams();
+   qs.set('root', root);
+   qs.set('path', filePath);
+-  return `api/subtitle?${qs.toString()}`;
++  return apiUrl(`api/subtitle?${qs.toString()}`);
+ }
+diff -ruN a/src/components/MediaInfoModal.tsx b/src/components/MediaInfoModal.tsx
+--- a/src/components/MediaInfoModal.tsx	2026-12-09 23:07:54
++++ b/src/components/MediaInfoModal.tsx	2026-12-09 23:07:54
+@@ -1,3 +1,4 @@
++import { useEffect } from 'react';
+ import type { BrowserCodecMatrix } from '../player/capabilities';
+ import type { PlaybackPlan } from '../player/strategy';
+ import type { ProbeResponse, ServerCapabilities } from '../types/api';
+@@ -45,6 +46,17 @@
+   codecMatrix,
+   serverCaps,
+ }: MediaInfoModalProps) {
++  useEffect(() => {
++    if (!open) return;
++    const onKeyDown = (event: KeyboardEvent) => {
++      if (event.key !== 'Escape') return;
++      event.preventDefault();
++      onClose();
++    };
++    window.addEventListener('keydown', onKeyDown);
++    return () => window.removeEventListener('keydown', onKeyDown);
++  }, [open, onClose]);
++
+   if (!open) return null;
+ 
+   const videoTrack = probe?.media.videoTracks[0];
+diff -ruN a/src/components/VideoPlayer.tsx b/src/components/VideoPlayer.tsx
+--- a/src/components/VideoPlayer.tsx	2026-12-09 23:07:54
++++ b/src/components/VideoPlayer.tsx	2026-12-09 23:07:54
+@@ -614,8 +614,13 @@
+   // Desktop keyboard shortcuts
+   useEffect(() => {
+     const onKeyDown = (e: KeyboardEvent) => {
+-      const tag = (e.target as HTMLElement | null)?.tagName;
++      const target = e.target as HTMLElement | null;
++      const tag = target?.tagName;
+       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
++      if (target?.isContentEditable) return;
++      // The media-info dialog is open; let it own Escape and avoid driving the
++      // player behind it from the global shortcut handler.
++      if (document.querySelector('.mplayer-root .modal-backdrop')) return;
+       if (e.metaKey || e.ctrlKey || e.altKey) return;
+ 
+       switch (e.key) {
+@@ -695,6 +700,12 @@
+         case 'b':
+         case 'B':
+           e.preventDefault();
++          // The playlist is outside the fullscreen stage, so leave native or
++          // CSS fullscreen before toggling it; otherwise the key would act on
++          // an invisible panel.
++          if (isPseudoFullscreen || getFullscreenElement()) {
++            void toggleFullscreen();
++          }
+           setSidebarOpen((v) => !v);
+           break;
+         case 'n':
+@@ -989,9 +1000,9 @@
+                   setControlsVisible(true);
+                   const codeMap: Record<number, string> = {
+                     1: '播放被中止',
+-                    2: '网络传输错误，请检查连接或反代配置',
++                    2: '网络传输错误：请检查连接、反向代理，或重新登录 DSH 后刷新页面',
+                     3: '视频解码错误：该视频的编码规格可能超出当前浏览器硬解能力',
+-                    4: '当前浏览器不支持该媒体格式或编解码器',
++                    4: '当前浏览器不支持该媒体格式或编解码器（若刚重新登录 DSH，请刷新页面）',
+                   };
+                   setMediaError(codeMap[err?.code ?? 4] ?? '媒体播放失败');
+                 }}
+@@ -1126,7 +1137,12 @@
+                     <button
+                       type="button"
+                       className="hud-btn desktop-only"
+-                      onClick={() => setSidebarOpen((v) => !v)}
++                      onClick={() => {
++                        if (isPseudoFullscreen || getFullscreenElement()) {
++                          void toggleFullscreen();
++                        }
++                        setSidebarOpen((v) => !v);
++                      }}
+                       title="展开/收起播放列表 (B)"
+                       aria-label="Toggle playlist sidebar"
+                     >
+diff -ruN a/src/hooks/useTheme.ts b/src/hooks/useTheme.ts
+--- a/src/hooks/useTheme.ts	2026-12-09 23:07:54
++++ b/src/hooks/useTheme.ts	2026-12-09 23:07:54
+@@ -5,7 +5,7 @@
+ 
+ const STORAGE_KEY = 'mplayer_theme_v1';
+ 
+-function readStoredPreference(): ThemePreference {
++function readStoredPreference(): ThemePreference | null {
+   try {
+     const raw = localStorage.getItem(STORAGE_KEY);
+     if (raw === 'dark' || raw === 'light' || raw === 'system') {
+@@ -14,7 +14,7 @@
+   } catch {
+     // Ignore private-mode storage errors
+   }
+-  return 'dark';
++  return null;
+ }
+ 
+ function getSystemTheme(): ResolvedTheme {
+@@ -22,28 +22,24 @@
+   return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+ }
+ 
+-function applyThemeToDocument(resolved: ResolvedTheme): void {
+-  if (typeof document === 'undefined') return;
+-  document.documentElement.dataset.theme = resolved;
+-  document.documentElement.style.colorScheme = resolved;
+-
+-  const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+-  if (meta) {
+-    meta.content = resolved === 'light' ? '#ffffff' : '#151517';
+-  }
+-}
+-
+-export function useTheme() {
+-  const [preference, setPreference] = useState<ThemePreference>(() => readStoredPreference());
++/**
++ * Resolves mplayer's theme preference against DSH's active scheme.
++ *
++ * The caller owns the rendered `data-theme` attribute: in the DSH panel the
++ * plugin wrapper writes it, so documentElement and the host shell stay
++ * untouched. `forcedScheme` is DSH's scheme and applies while the preference is
++ * `system`; an explicit choice in the panel wins and is persisted.
++ */
++export function useTheme(forcedScheme?: ResolvedTheme) {
++  const [preference, setPreference] = useState<ThemePreference>(
++    () => readStoredPreference() ?? 'system',
++  );
+   const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(() => getSystemTheme());
+ 
+-  const resolved: ResolvedTheme = preference === 'system' ? systemTheme : preference;
++  const resolved: ResolvedTheme =
++    preference === 'system' ? (forcedScheme ?? systemTheme) : preference;
+ 
+   useEffect(() => {
+-    applyThemeToDocument(resolved);
+-  }, [resolved]);
+-
+-  useEffect(() => {
+     if (typeof window === 'undefined' || !window.matchMedia) return;
+     const mq = window.matchMedia('(prefers-color-scheme: light)');
+     const onChange = (e: MediaQueryListEvent) => {
+@@ -77,3 +73,6 @@
+ 
+   return { preference, resolved, setTheme, cycleTheme };
+ }
++
++/** The theme controller `App` receives from its DSH wrapper. */
++export type ThemeController = ReturnType<typeof useTheme>;
+diff -ruN a/src/main.tsx b/src/main.tsx
+--- a/src/main.tsx	2026-12-09 23:07:54
++++ b/src/main.tsx	2026-12-09 23:07:54
+@@ -1,10 +1,27 @@
+-import { StrictMode } from 'react';
++import { StrictMode, useEffect } from 'react';
+ import { createRoot } from 'react-dom/client';
+ import { App } from './App';
++import { useTheme } from './hooks/useTheme';
+ import './index.css';
+ 
++/**
++ * Standalone bootstrap kept for local development of the vendored app. The DSH
++ * panel supplies its own theme controller from the plugin wrapper instead.
++ */
++function Root() {
++  const theme = useTheme();
++
++  useEffect(() => {
++    // Standalone only: the document, not a plugin wrapper, owns data-theme.
++    document.documentElement.dataset.theme = theme.resolved;
++    document.documentElement.style.colorScheme = theme.resolved;
++  }, [theme.resolved]);
++
++  return <App theme={theme} />;
++}
++
+ createRoot(document.getElementById('root')!).render(
+   <StrictMode>
+-    <App />
++    <Root />
+   </StrictMode>,
+ );

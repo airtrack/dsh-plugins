@@ -1,0 +1,121 @@
+/* Plugin-shell overrides layered after the scoped mplayer stylesheet. */
+
+.mplayer-root {
+  position: relative;
+  z-index: 0;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  color-scheme: dark;
+  container-type: inline-size;
+  container-name: mplayer;
+}
+
+.mplayer-root[data-theme='light'] {
+  color-scheme: light;
+}
+
+/* mplayer sizes its shell for a whole document; the panel is the viewport. */
+.mplayer-root .app-shell {
+  height: 100%;
+  min-height: 0;
+}
+
+.mplayer-root .app-body {
+  min-height: 0;
+}
+
+.mplayer-root .video-element {
+  max-height: 100%;
+}
+
+/* Below 900px the vendored browser view drops its internal scroll container and
+   expects the document to scroll. A DSH panel has no document scroller, so the
+   panel's own body becomes one and the fixed shell height stays intact. */
+@container mplayer (max-width: 900px) {
+  .mplayer-root .app-body {
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+
+  .mplayer-root .browser-layout {
+    flex: none;
+  }
+
+  .mplayer-root .browser-main {
+    overflow-y: visible;
+  }
+
+  /* The player view is different: the vendored sheet pins the stage inside a
+     100dvh shell and scrolls only the playlist. Fill the panel instead of the
+     host viewport and keep that internal scrolling intact. */
+  .mplayer-root .app-shell.in-player {
+    height: 100%;
+    min-height: 0;
+  }
+}
+
+/* Short landscape viewports reopen the vendored document flow; inside the panel
+   the body must scroll again or the playlist becomes unreachable. */
+@media (orientation: landscape) and (max-height: 520px) {
+  .mplayer-root .app-shell.in-player {
+    height: 100%;
+  }
+
+  .mplayer-root .app-shell.in-player .app-body {
+    overflow-y: auto;
+  }
+
+  .mplayer-root .app-shell.in-player .player-workspace {
+    overflow: visible;
+  }
+}
+
+/* A fullscreen stage is sized by the viewport, not by the panel container, so
+   restore the compact controls the narrow container query hides. */
+.mplayer-root .video-stage:fullscreen .desktop-only {
+  display: inline-flex !important;
+}
+
+/* mplayer's modal is viewport-fixed in the standalone app; keep it inside the
+   panel so it cannot cover the DSH sidebar and composer. */
+.mplayer-root .modal-backdrop {
+  position: absolute;
+}
+
+.mplayer-root .modal-card {
+  max-height: calc(100% - 32px);
+}
+
+.mplayer-root.mplayer-crash {
+  align-items: center;
+  justify-content: center;
+  padding: 32px;
+  background: var(--dsw-alias-bg-base, #0b0f15);
+  color: var(--dsw-alias-label-primary, #edf2f9);
+  font: 13px/1.6 var(--font-sans);
+}
+
+.mplayer-root.mplayer-crash > div {
+  max-width: 560px;
+  padding: 20px 22px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.12));
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-1, #11161f);
+}
+
+.mplayer-root.mplayer-crash p {
+  margin: 8px 0 0;
+  font-family: var(--font-mono);
+  color: var(--dsw-alias-state-error-primary, #fb7185);
+  overflow-wrap: anywhere;
+}

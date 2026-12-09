@@ -1,0 +1,11 @@
+- insert:
+    - id: mplayer
+      name: '@local/dsh-mplayer'
+      # Optional library configuration (uncomment and edit to set):
+      #   root: /Users/you/Movies          # primary root; MPLAYER_ROOT or $HOME otherwise
+      #   mounts:                          # extra roots; MPLAYER_MOUNTS otherwise
+      #     - /Volumes/ExternalSSD
+      #     - name: NAS
+      #       path: /Volumes/NAS/movies
+      #   discoverVolumes: true            # mounted-drive discovery; MPLAYER_NO_VOLUMES=1 disables
+      config: {}
