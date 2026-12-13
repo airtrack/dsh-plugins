@@ -21,6 +21,12 @@ import { ACTIONS, createService } from './lib/service.js'
 import { createProbe, createRunner, resolveConfig } from './lib/probe.js'
 
 export const name = 'session-locks'
+/**
+ * `connection` is injected for its WebServer admission listener: the panel
+ * route is declared `required`, and without a registered `webserver/authorize`
+ * listener the WebServer refuses every request with 503. The panel itself
+ * never calls into `connection`.
+ */
 export const inject = ['webServer', 'connection']
 
 /** The one browser-facing endpoint. */
@@ -127,21 +133,12 @@ export function apply(ctx, rawConfig = {}) {
   const service = createService({ config, probe, run, logger: ctx.logger })
 
   /**
-   * Apply Connection's Host/Origin and browser-authentication checks. A
-   * failure to evaluate them refuses the request rather than opening the route.
-   * @param {import('node:http').IncomingMessage} request - request.
-   * @returns {401 | 403 | undefined} rejection status.
-   */
-  function rejectionFor(request) {
-    try {
-      return ctx.connection.requestRejection({ headers: request.headers })
-    } catch {
-      return 403
-    }
-  }
-
-  /**
-   * Answer one state or action request.
+   * Answer one admitted state or action request.
+   *
+   * WebServer's route admission already ran: the route is registered with
+   * `auth: 'required'`, so Connection applied its Host/Origin fence and
+   * verified the browser credential before this handler was called, and a
+   * refused request never reaches it.
    * @param {import('node:http').IncomingMessage} request - request.
    * @param {import('node:http').ServerResponse} response - response.
    * @returns {Promise<void>} resolves after the response is written.
@@ -149,14 +146,6 @@ export function apply(ctx, rawConfig = {}) {
   async function handleRequest(request, response) {
     if (process.platform !== 'darwin') {
       sendJson(response, 501, { ok: false, message: 'this plugin only supports macOS' })
-      return
-    }
-    const rejection = rejectionFor(request)
-    if (rejection !== undefined) {
-      sendJson(response, rejection, {
-        ok: false,
-        message: rejection === 401 ? 'authentication is required' : 'this client may not use the session-lock panel',
-      })
       return
     }
     if ((request.method ?? 'GET').toUpperCase() !== 'POST') {
@@ -216,6 +205,9 @@ export function apply(ctx, rawConfig = {}) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ROUTE,
+    // The browser credential is checked by Connection's `webserver/authorize`
+    // listener, so only a request carrying a live Peer reaches the handler.
+    auth: 'required',
     handler: (request, response) => {
       handleRequest(request, response).catch((error) => {
         ctx.logger?.warn?.('session-locks: request handler failed', error)

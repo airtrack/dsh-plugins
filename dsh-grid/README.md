@@ -28,12 +28,12 @@ plugin at another directory. A version 1 or 2 `db.json` from the standalone Grid
 app is migrated on first load.
 
 Device requests go from the DSH Host process to the LAN addresses configured in
-the inventory; nothing from the inventory is sent to the model. The plugin
-applies DSH's own Connection check to every `/plugin-grid` request, so only an
-authenticated DSH browser (or a reverse proxy that already enforces auth) can
-read or change the inventory; without the Connection service it falls back to
-loopback clients only. Keep the DSH web server on loopback or behind your
-reverse proxy as usual.
+the inventory; nothing from the inventory is sent to the model. The
+`/plugin-grid` route is registered with `auth: 'required'`, so WebServer and
+Connection apply the Host/Origin fence and the browser-authentication check
+before the handler runs: only an authenticated DSH browser (or a reverse proxy
+that already enforces auth) can read or change the inventory. Keep the DSH web
+server on loopback or behind your reverse proxy as usual.
 
 Two DSH profiles (desktop and web) that run at the same time share this one
 inventory file, so concurrent edits race at the file level.

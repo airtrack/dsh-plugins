@@ -6,10 +6,10 @@
  * under `/plugin-mplayer`, so the browser half keeps mplayer's `/api/...`
  * requests without a second process or port.
  *
- * Every request goes through DSH's own Connection check first: the API can
- * enumerate and stream local files, so an unauthenticated browser must never
- * reach it. Without the Connection service the route falls back to loopback
- * clients only.
+ * The route is registered with `auth: 'required'`, so WebServer and
+ * Connection apply the Host/Origin fence and the browser-authentication check
+ * before the handler runs: the API can enumerate and stream local files, so an
+ * unauthenticated browser must never reach it.
  */
 
 import fs from 'node:fs';
@@ -23,10 +23,6 @@ export const name = 'mplayer'
 export const inject = ['webServer']
 
 const ROUTE_PREFIX = '/plugin-mplayer'
-
-/** Message local clients see when DSH's Connection service rejects them. */
-const UNAUTHORIZED_MESSAGE = '请先登录 DSH 后再访问 mplayer。'
-const FORBIDDEN_MESSAGE = 'mplayer 接口仅允许本机访问。'
 
 /** Accepts the `mounts` plugin-config forms and resolves each path. */
 function normalizeMounts(value: unknown): CustomMountConfig[] | undefined {
@@ -87,48 +83,6 @@ function resolveConfig(config: any): ServerConfig {
   }
 }
 
-function isLoopback(request: IncomingMessage): boolean {
-  const address = request.socket?.remoteAddress
-  return (
-    address === undefined ||
-    address === '127.0.0.1' ||
-    address === '::1' ||
-    address === '::ffff:127.0.0.1'
-  )
-}
-
-/** Answers an unauthenticated request; returns true when it already did. */
-function denyUntrusted(ctx: any, request: IncomingMessage, response: ServerResponse): boolean {
-  try {
-    const connection = ctx.get?.('connection')
-    if (connection !== undefined && typeof connection.requestRejection === 'function') {
-      const rejection = connection.requestRejection({ headers: request.headers })
-      if (rejection !== undefined) {
-        response.statusCode = rejection
-        response.setHeader('content-type', 'application/json; charset=utf-8')
-        response.end(
-          JSON.stringify({
-            code: rejection === 403 ? 'forbidden' : 'unauthorized',
-            message: UNAUTHORIZED_MESSAGE,
-          }),
-        )
-        return true
-      }
-      return false
-    }
-  } catch (error) {
-    ctx.logger?.warn?.('mplayer: connection authentication failed', error)
-  }
-
-  if (!isLoopback(request)) {
-    response.statusCode = 403
-    response.setHeader('content-type', 'application/json; charset=utf-8')
-    response.end(JSON.stringify({ code: 'forbidden', message: FORBIDDEN_MESSAGE }))
-    return true
-  }
-  return false
-}
-
 function sendJsonError(response: ServerResponse, status: number, message: string): void {
   if (response.headersSent) {
     response.end()
@@ -169,9 +123,11 @@ export function apply(ctx: any, config: any = {}): void {
       ctx.webServer.register({
         kind: 'prefix',
         path: ROUTE_PREFIX,
+        // The browser credential is checked by Connection's
+        // `webserver/authorize` listener, so only a request carrying a live
+        // Peer reaches the handler.
+        auth: 'required',
         handler(request: IncomingMessage, response: ServerResponse) {
-          if (denyUntrusted(ctx, request, response)) return
-
           const relativePath = stripRoutePrefix(request)
           if (!relativePath.startsWith('/api/')) {
             sendJsonError(response, 404, 'Not found')

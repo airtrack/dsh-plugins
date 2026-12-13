@@ -47,9 +47,10 @@ The bundle row accepts optional keys in `cordis.patch.yml`:
 - The browser talks to `/plugin-mplayer/api/...`; no second process or port.
 - File listings, probe results and video bytes stay on the machine. Nothing from
   the library is sent to the model.
-- Every request passes DSH's own Connection check, so only an authenticated DSH
-  browser (or a reverse proxy that already enforces auth) can list files or
-  stream them. Without the Connection service the route only accepts loopback.
+- The route is registered with `auth: 'required'`, so WebServer and Connection
+  apply the Host/Origin fence and the browser-authentication check before the
+  handler runs: only an authenticated DSH browser (or a reverse proxy that
+  already enforces auth) can list files or stream them.
 - The default root is `$HOME` and mounted drives are discovered automatically;
   the panel can therefore browse anything the DSH host user can read. Set
   `root`/`mounts` to narrow it, or disable hidden files in the panel toolbar.
@@ -77,7 +78,7 @@ node scripts/build.mjs   # writes index.js and client.js
 ```
 
 - `host/index.ts` mounts mplayer's Express app on the DSH `webServer` at
-  `/plugin-mplayer` and wraps it in the Connection check.
+  `/plugin-mplayer` with `auth: 'required'` route admission.
 - `web/entry.tsx` renders the vendored React app inside the `main` slot with
   DSH theme following and the scoped stylesheet; the sidebar entry registers in
   `sidebar.panellist` with the matching `mplayer` id.

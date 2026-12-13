@@ -2835,46 +2835,18 @@ async function writeWebResponse(response, res) {
     stream.pipe(res);
   });
 }
-function isLoopback(request) {
-  const address = request.socket?.remoteAddress;
-  return address === void 0 || address === "127.0.0.1" || address === "::1" || address === "::ffff:127.0.0.1";
-}
-function denyUntrusted(ctx, request, response) {
-  try {
-    const connection = ctx.get?.("connection");
-    if (connection !== void 0 && typeof connection.requestRejection === "function") {
-      const rejection = connection.requestRejection({ headers: request.headers });
-      if (rejection !== void 0) {
-        response.statusCode = rejection;
-        response.setHeader("content-type", "application/json; charset=utf-8");
-        response.end(JSON.stringify({
-          code: rejection === 403 ? "forbidden" : "unauthorized",
-          message: "\u8BF7\u5148\u767B\u5F55 DSH \u540E\u518D\u8BBF\u95EE Grid\u3002"
-        }));
-        return true;
-      }
-      return false;
-    }
-  } catch (error) {
-    ctx.logger?.warn?.("grid: connection authentication failed", error);
-  }
-  if (!isLoopback(request)) {
-    response.statusCode = 403;
-    response.setHeader("content-type", "application/json; charset=utf-8");
-    response.end(JSON.stringify({ code: "forbidden", message: "Grid \u63A5\u53E3\u4EC5\u5141\u8BB8\u672C\u673A\u8BBF\u95EE\u3002" }));
-    return true;
-  }
-  return false;
-}
 function apply(ctx) {
   ctx.logger?.debug?.(`grid: inventory at ${getDataFile()}`);
   ctx.effect(
     () => ctx.webServer.register({
       kind: "prefix",
       path: ROUTE_PREFIX,
+      // The browser credential is checked by Connection's
+      // `webserver/authorize` listener, so only a request carrying a live
+      // Peer reaches the handler.
+      auth: "required",
       async handler(request, response) {
         try {
-          if (denyUntrusted(ctx, request, response)) return;
           const url = new URL(request.url ?? "/", "http://localhost");
           const path2 = url.pathname.slice(ROUTE_PREFIX.length);
           if (!path2.startsWith("/api/")) {

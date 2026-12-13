@@ -68,37 +68,6 @@ async function writeWebResponse(response, res) {
   })
 }
 
-function isLoopback(request) {
-  const address = request.socket?.remoteAddress
-  return address === undefined || address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1'
-}
-
-/** Reject a request that did not come through the harness's authenticated peer. */
-function denyUntrusted(ctx, request, response) {
-  try {
-    const connection = ctx.get?.('connection')
-    if (connection !== undefined && typeof connection.requestRejection === 'function') {
-      const rejection = connection.requestRejection({ headers: request.headers })
-      if (rejection !== undefined) {
-        response.statusCode = rejection
-        response.setHeader('content-type', 'application/json; charset=utf-8')
-        response.end(JSON.stringify({ ok: false, error: { message: 'not authorized' } }))
-        return true
-      }
-      return false
-    }
-  } catch (error) {
-    ctx.logger?.warn?.(`acp-client: connection check failed: ${error?.message ?? error}`)
-  }
-  if (!isLoopback(request)) {
-    response.statusCode = 403
-    response.setHeader('content-type', 'application/json; charset=utf-8')
-    response.end(JSON.stringify({ ok: false, error: { message: 'loopback access only' } }))
-    return true
-  }
-  return false
-}
-
 /** Read one JSON body with a bounded size. */
 async function readJsonBody(request, limit = 1_000_000) {
   const text = await request.text()
@@ -213,9 +182,11 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: ROUTE_PREFIX,
+    // The browser credential is checked by Connection's `webserver/authorize`
+    // listener, so only a request carrying a live Peer reaches the handler.
+    auth: 'required',
     async handler(request, response) {
       try {
-        if (denyUntrusted(ctx, request, response)) return
         await ready
         const webRequest = toWebRequest(request)
         const url = new URL(webRequest.url)

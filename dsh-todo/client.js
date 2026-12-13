@@ -10,6 +10,16 @@ window.__ModuleLoader__.load({
     const DOCK_TAB_ID = 'todo'
     const DOCK_TAB_KIND = 'todo'
     const API_ROUTE = '/todo/api'
+    /**
+     * What the DSH WebServer means when it refuses the route before the todo
+     * handler runs: those refusals carry no JSON body, so map the status to
+     * the same wording the host used to answer.
+     */
+    const DENIAL_MESSAGES = {
+      401: 'authentication is required',
+      403: 'this client may not use the todo API',
+      503: 'authentication is unavailable',
+    }
 
     /** The language the page is rendered in; the locale service synchronizes `document.lang`. */
     function uiLocale() {
@@ -167,7 +177,7 @@ window.__ModuleLoader__.load({
       if (payload === null || typeof payload !== 'object' || payload.ok !== true) {
         const message = payload !== null && typeof payload.message === 'string'
           ? payload.message
-          : `HTTP ${response.status}`
+          : DENIAL_MESSAGES[response.status] ?? `HTTP ${response.status}`
         throw new Error(message)
       }
       return payload.value

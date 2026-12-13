@@ -831,12 +831,6 @@ async function buildStats(
   }
 }
 
-/** Loopback-only response gate for a local-only stats endpoint. */
-function isLoopback(request) {
-  const address = request.socket?.remoteAddress
-  return address === undefined || address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1'
-}
-
 /** Write one JSON response with no-store caching. */
 function sendJson(response, status, value) {
   const body = JSON.stringify(value)
@@ -1059,12 +1053,11 @@ export function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ROUTE_PATH,
+    // The browser credential is checked by Connection's `webserver/authorize`
+    // listener, so only a request carrying a live Peer reaches the handler.
+    auth: 'required',
     async handler(request, response) {
       try {
-        if (!isLoopback(request)) {
-          sendJson(response, 403, { error: 'loopback access only' })
-          return
-        }
         if (request.method !== 'GET' && request.method !== 'HEAD') {
           response.setHeader('Allow', 'GET, HEAD')
           sendJson(response, 405, { error: 'method not allowed' })

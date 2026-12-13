@@ -30,6 +30,12 @@ import os from 'node:os'
 import path from 'node:path'
 
 export const name = 'todo'
+/**
+ * `connection` is injected for its WebServer admission listener: the todo API
+ * route is declared `required`, and without a registered `webserver/authorize`
+ * listener the WebServer refuses every request with 503. The todo API itself
+ * never calls into `connection`.
+ */
 export const inject = ['webServer', 'connection']
 
 /** The one browser-facing endpoint. */
@@ -1046,25 +1052,16 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   /**
-   * Answer one API request: authenticate, enforce POST, parse, dispatch.
+   * Answer one admitted API request: enforce POST, parse, dispatch.
+   *
+   * WebServer's route admission already ran: the route is registered with
+   * `auth: 'required'`, so Connection applied its Host/Origin fence and
+   * verified the browser credential before this handler was called, and a
+   * refused request never reaches it.
    * @param {import('node:http').IncomingMessage} request - the request.
    * @param {import('node:http').ServerResponse} response - the response.
    */
   async function handleRequest(request, response) {
-    let rejection
-    try {
-      rejection = ctx.connection.requestRejection(request)
-    } catch (error) {
-      ctx.logger?.warn?.('todo: admission check failed; refusing the request', error)
-      rejection = 403
-    }
-    if (rejection !== undefined) {
-      sendJson(response, rejection, {
-        ok: false,
-        message: rejection === 401 ? 'authentication is required' : 'this client may not use the todo API',
-      })
-      return
-    }
     if ((request.method ?? 'GET').toUpperCase() !== 'POST') {
       sendJson(response, 405, { ok: false, message: 'only POST is supported' }, { allow: 'POST' })
       return
@@ -1093,6 +1090,9 @@ export function apply(ctx, rawConfig = {}) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: API_ROUTE,
+    // The browser credential is checked by Connection's `webserver/authorize`
+    // listener, so only a request carrying a live Peer reaches the handler.
+    auth: 'required',
     handler: (request, response) => {
       handleRequest(request, response).catch((error) => {
         ctx.logger?.warn?.('todo: request handler failed', error)

@@ -26297,8 +26297,6 @@ Options:
 var name = "mplayer";
 var inject = ["webServer"];
 var ROUTE_PREFIX = "/plugin-mplayer";
-var UNAUTHORIZED_MESSAGE = "\u8BF7\u5148\u767B\u5F55 DSH \u540E\u518D\u8BBF\u95EE mplayer\u3002";
-var FORBIDDEN_MESSAGE = "mplayer \u63A5\u53E3\u4EC5\u5141\u8BB8\u672C\u673A\u8BBF\u95EE\u3002";
 function normalizeMounts(value) {
   if (!Array.isArray(value)) return void 0;
   const mounts = [];
@@ -26342,39 +26340,6 @@ function resolveConfig(config) {
     staticDir: ""
   };
 }
-function isLoopback(request) {
-  const address = request.socket?.remoteAddress;
-  return address === void 0 || address === "127.0.0.1" || address === "::1" || address === "::ffff:127.0.0.1";
-}
-function denyUntrusted(ctx, request, response) {
-  try {
-    const connection = ctx.get?.("connection");
-    if (connection !== void 0 && typeof connection.requestRejection === "function") {
-      const rejection = connection.requestRejection({ headers: request.headers });
-      if (rejection !== void 0) {
-        response.statusCode = rejection;
-        response.setHeader("content-type", "application/json; charset=utf-8");
-        response.end(
-          JSON.stringify({
-            code: rejection === 403 ? "forbidden" : "unauthorized",
-            message: UNAUTHORIZED_MESSAGE
-          })
-        );
-        return true;
-      }
-      return false;
-    }
-  } catch (error) {
-    ctx.logger?.warn?.("mplayer: connection authentication failed", error);
-  }
-  if (!isLoopback(request)) {
-    response.statusCode = 403;
-    response.setHeader("content-type", "application/json; charset=utf-8");
-    response.end(JSON.stringify({ code: "forbidden", message: FORBIDDEN_MESSAGE }));
-    return true;
-  }
-  return false;
-}
 function sendJsonError(response, status, message) {
   if (response.headersSent) {
     response.end();
@@ -26406,8 +26371,11 @@ function apply(ctx, config = {}) {
     () => ctx.webServer.register({
       kind: "prefix",
       path: ROUTE_PREFIX,
+      // The browser credential is checked by Connection's
+      // `webserver/authorize` listener, so only a request carrying a live
+      // Peer reaches the handler.
+      auth: "required",
       handler(request, response) {
-        if (denyUntrusted(ctx, request, response)) return;
         const relativePath = stripRoutePrefix(request);
         if (!relativePath.startsWith("/api/")) {
           sendJsonError(response, 404, "Not found");

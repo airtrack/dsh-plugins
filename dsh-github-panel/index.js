@@ -6,8 +6,10 @@
  * model's context, and is stored by `store.js` under DSH_HOME so a DSH restart
  * keeps the account signed in.
  *
- * Endpoints are same-origin under `/plugin-github` and answer loopback clients
- * only. GitHub failures are mapped to stable codes the client can localize:
+ * Endpoints are same-origin under `/plugin-github`, registered with
+ * `auth: 'required'` so WebServer and Connection check the browser credential
+ * before the handler runs. GitHub failures are mapped to stable codes the
+ * client can localize:
  * `signed-out`, `unauthorized`, `rate-limited`, `not-found`, `network`.
  *
  * @module @local/dsh-github-panel
@@ -72,11 +74,6 @@ function cacheClear(prefix) {
   for (const key of [...cache.keys()]) {
     if (prefix === undefined || key.startsWith(prefix)) cache.delete(key)
   }
-}
-
-function isLoopback(request) {
-  const address = request.socket?.remoteAddress
-  return address === undefined || address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1'
 }
 
 function sendJson(response, status, value) {
@@ -799,15 +796,11 @@ export function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: ROUTE_PREFIX,
+    // The browser credential is checked by Connection's `webserver/authorize`
+    // listener, so only a request carrying a live Peer reaches the handler.
+    auth: 'required',
     async handler(request, response) {
       try {
-        if (!isLoopback(request)) {
-          sendJson(response, 403, {
-            error: 'The GitHub panel API is available to loopback clients only',
-            code: 'local-only',
-          })
-          return
-        }
         const url = new URL(request.url ?? '/', 'http://localhost')
         const pathname = url.pathname.slice(ROUTE_PREFIX.length) || '/'
         await dispatch(request, response, pathname, url)

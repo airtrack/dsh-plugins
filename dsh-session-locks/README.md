@@ -93,6 +93,6 @@ The Host half needs no build step. The Client half is a plain `window.__ModuleLo
 
 - macOS only (`lsof`, `launchctl`, `osascript`). The route answers 501 elsewhere.
 - Every action is deliberately user-triggered; the plugin adds no agent tool.
-- The web route accepts only the fixed operation names `state`, `quitDesktop`, `forceQuit`, and `restartWeb`; it cannot be turned into an arbitrary command runner. Requests go through Connection's browser-authentication check.
+- The web route accepts only the fixed operation names `state`, `quitDesktop`, `forceQuit`, and `restartWeb`; it cannot be turned into an arbitrary command runner. The route is registered with `auth: 'required'`, so WebServer and Connection apply the Host/Origin fence and the browser-authentication check before the handler runs.
 - The panel reads lock holders with lsof, so a process must already be visible to that user's lsof to appear. It does not read session titles; it shows the session id and the escaped workspace directory.
 - `SIGTERM` fallback kills only the lock-holding host process. The desktop app may keep running and could reopen that session later, which is why graceful quit is the primary action.
