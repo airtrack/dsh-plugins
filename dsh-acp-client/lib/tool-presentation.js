@@ -115,7 +115,9 @@ export function classifyToolCall(toolCall) {
   // File mutations first: a diff block is the strongest signal, and a write's
   // inline content arrives before any diff.
   if (call.diffs.length > 0 || (call.path !== undefined && (content !== undefined || (oldText !== undefined && newText !== undefined)))) {
-    if (content !== undefined || call.diffs.some(diff => diff.oldText === null) || /\b(write|create|add)\b/.test(words)) return 'write'
+    if (content !== undefined || call.diffs.some(diff => diff.oldText === null)) return 'write'
+    if ((oldText !== undefined && newText !== undefined) || call.kind === 'edit') return 'edit'
+    if (call.kind === 'write' || /\b(write|create)\b/.test(words)) return 'write'
     return 'edit'
   }
   if (call.command !== undefined) return 'bash'
@@ -195,7 +197,8 @@ function nativeArguments(family, call) {
     }
     case 'grep': {
       const path = firstString(call.args.path, call.args.directory, call.args.dir)
-      const include = firstString(call.args.include, call.args.glob)
+      const rawInclude = firstString(call.args.include, call.args.glob)
+      const include = rawInclude !== undefined && validInclude(rawInclude) ? rawInclude : undefined
       return {
         pattern: call.pattern,
         ...(path === undefined ? {} : { path }),
@@ -222,6 +225,237 @@ function nativeArguments(family, call) {
 
 function positiveInteger(value) {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 ? value : undefined
+}
+
+function nonNegativeInteger(value) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined
+}
+
+function integer(value) {
+  return typeof value === 'number' && Number.isInteger(value) ? value : undefined
+}
+
+/** Match DSH `search-card-model` include validation so invalid globs do not void the card. */
+function validInclude(include) {
+  if (include.trim() === '' || include.startsWith('!')) return false
+  let braceDepth = 0
+  for (const ch of include) {
+    if (ch === '{') braceDepth += 1
+    else if (ch === '}') braceDepth = Math.max(0, braceDepth - 1)
+    else if (ch === ',' && braceDepth === 0) return false
+  }
+  return true
+}
+
+function resolvedBashCwd(call, sessionCwd) {
+  const workdir = firstString(call.args.workdir, call.args.cwd)
+  if (workdir !== undefined) {
+    return absolutePath(sessionCwd, workdir) ?? (isAbsolute(workdir) ? workdir : undefined)
+  }
+  return sessionCwd !== '' ? sessionCwd : undefined
+}
+
+function settledText(call, status) {
+  const text = resultTextOf(call)
+  return text !== '' ? text : status === 'failed' ? 'failed' : 'completed'
+}
+
+function textTruncated(rawOutput, text) {
+  if (typeof rawOutput?.truncated === 'boolean') return rawOutput.truncated
+  return /\b(?:truncated|showing first \d+|results? truncated|more matches)\b/iu.test(text)
+}
+
+function grepMetaOf(call, cwd, acp) {
+  const raw = call.rawOutput !== null && typeof call.rawOutput === 'object' && !Array.isArray(call.rawOutput)
+    ? call.rawOutput
+    : undefined
+  const text = resultTextOf(call)
+  const truncated = textTruncated(raw, text)
+  const filesByPath = new Map()
+  const addMatch = (filePath, lineNumber, line) => {
+    const cleanPath = String(filePath ?? '').trim()
+    const num = positiveInteger(Number(lineNumber))
+    if (cleanPath === '' || num === undefined) return
+    let group = filesByPath.get(cleanPath)
+    if (group === undefined) {
+      group = { path: cleanPath, matches: [] }
+      filesByPath.set(cleanPath, group)
+    }
+    group.matches.push({ lineNumber: num, line: String(line ?? '') })
+  }
+
+  let structured = false
+  if (Array.isArray(raw?.files)) {
+    structured = true
+    for (const item of raw.files) {
+      if (item === null || typeof item !== 'object') continue
+      const p = firstString(item.path, item.file, item.filePath)
+      if (p !== undefined && Array.isArray(item.matches)) {
+        for (const m of item.matches) {
+          addMatch(p, m?.lineNumber ?? m?.line_number ?? m?.line, m?.line ?? m?.text ?? m?.content ?? '')
+        }
+      }
+    }
+  } else if (Array.isArray(raw?.matches ?? raw?.results ?? (Array.isArray(call.rawOutput) ? call.rawOutput : undefined))) {
+    structured = true
+    const list = raw?.matches ?? raw?.results ?? call.rawOutput
+    for (const m of list) {
+      if (m === null || typeof m !== 'object') continue
+      addMatch(
+        firstString(m.path, m.file, m.filePath),
+        m.lineNumber ?? m.line_number ?? m.line,
+        m.text ?? m.lineText ?? (typeof m.line === 'string' ? m.line : m.content ?? ''),
+      )
+    }
+  } else if (text !== '') {
+    for (const rawLine of text.split(/\r?\n/u)) {
+      const m = /^(.*?):(\d+):(.*)$/u.exec(rawLine)
+      if (m !== null && m[1].trim() !== '' && !/^[a-z][a-z0-9+.-]*:\/\//iu.test(m[1])) {
+        addMatch(m[1], Number(m[2]), m[3])
+      }
+    }
+  }
+
+  const files = [...filesByPath.values()]
+  const parsedCount = files.reduce((sum, f) => sum + f.matches.length, 0)
+  const explicitEmpty = !structured && parsedCount === 0
+    && (text === '' || /\b(?:no matches|0 matches|no results)\b/iu.test(text))
+  if (!structured && parsedCount === 0 && !explicitEmpty) return null
+
+  const total = nonNegativeInteger(raw?.total) ?? parsedCount
+  const absPath = absolutePath(cwd, call.path)
+  return {
+    acp,
+    ...(absPath === undefined ? {} : { path: absPath }),
+    shape: 'matches',
+    files,
+    total: Math.max(total, parsedCount),
+    truncated,
+  }
+}
+
+function globMetaOf(call, cwd, acp) {
+  const raw = call.rawOutput !== null && typeof call.rawOutput === 'object' && !Array.isArray(call.rawOutput)
+    ? call.rawOutput
+    : undefined
+  const text = resultTextOf(call)
+  const truncated = textTruncated(raw, text)
+  const rawList = Array.isArray(raw?.paths) ? raw.paths
+    : Array.isArray(raw?.files) ? raw.files
+      : Array.isArray(call.rawOutput) ? call.rawOutput
+        : undefined
+  let paths = []
+  let structured = false
+  if (rawList !== undefined) {
+    structured = true
+    paths = rawList
+      .map(entry => (typeof entry === 'string' ? entry : firstString(entry?.path, entry?.file)))
+      .filter(entry => typeof entry === 'string' && entry.trim() !== '')
+  } else if (text !== '') {
+    const emptyNotice = /^\s*(?:no files(?: found| matched)?|0 files)\b/iu.test(text)
+    if (emptyNotice) {
+      structured = true
+      paths = []
+    } else {
+      const lines = text.split(/\r?\n/u).map(l => l.replace(/^\s*[-*]\s+/u, '').trim()).filter(Boolean)
+      const looksLikePaths = lines.length > 0 && lines.every(l => !l.includes(': ') && !/\.\s/u.test(l) && l.length <= 512)
+      if (looksLikePaths) {
+        structured = true
+        paths = lines
+      }
+    }
+  } else {
+    structured = true
+  }
+  if (!structured) return null
+  const total = nonNegativeInteger(raw?.total) ?? paths.length
+  const absPath = absolutePath(cwd, call.path)
+  return {
+    acp,
+    ...(absPath === undefined ? {} : { path: absPath }),
+    shape: 'paths',
+    paths,
+    total: Math.max(total, paths.length),
+    truncated,
+  }
+}
+
+function webSearchMetaOf(call, status, acp) {
+  const raw = call.rawOutput !== null && typeof call.rawOutput === 'object' && !Array.isArray(call.rawOutput)
+    ? call.rawOutput
+    : undefined
+  const text = resultTextOf(call)
+  const truncated = textTruncated(raw, text)
+  const rawSources = Array.isArray(raw?.sources) ? raw.sources
+    : Array.isArray(raw?.results) ? raw.results
+      : Array.isArray(call.rawOutput) ? call.rawOutput
+        : undefined
+  const sources = []
+  const seen = new Set()
+  const addSource = (url, entry) => {
+    if (typeof url !== 'string' || url.trim() === '' || seen.has(url)) return
+    seen.add(url)
+    const item = { url }
+    const title = firstString(entry?.title, entry?.name)
+    const snippet = firstString(entry?.snippet, entry?.description, entry?.summary, entry?.content)
+    const publishedAt = firstString(entry?.publishedAt, entry?.published_at, entry?.date)
+    if (title !== undefined) item.title = title
+    if (snippet !== undefined) item.snippet = snippet
+    if (publishedAt !== undefined) item.publishedAt = publishedAt
+    sources.push(item)
+  }
+
+  let structured = false
+  if (rawSources !== undefined) {
+    structured = true
+    for (const s of rawSources) {
+      if (typeof s === 'string') addSource(s)
+      else if (s !== null && typeof s === 'object') addSource(firstString(s.url, s.link, s.href), s)
+    }
+  } else {
+    for (const loc of Array.isArray(call.locations) ? call.locations : []) {
+      const uri = firstString(loc?.uri, loc?.url)
+      if (uri !== undefined && /^https?:\/\//iu.test(uri)) addSource(uri, loc)
+    }
+    for (const m of text.matchAll(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/gu)) {
+      addSource(m[2], { title: m[1].trim() })
+    }
+    for (const m of text.matchAll(/\bhttps?:\/\/[^\s<>"')]+/gu)) {
+      addSource(m[0])
+    }
+  }
+  const explicitEmpty = !structured && sources.length === 0
+    && (text === '' || /\b(?:no results|0 results)\b/iu.test(text))
+  if (!structured && sources.length === 0 && !explicitEmpty && status === 'failed') return null
+  if (!structured && sources.length === 0 && !explicitEmpty) return null
+
+  const answer = typeof raw?.answer === 'string' ? raw.answer
+    : (structured && text !== '' ? text : undefined)
+  return {
+    acp,
+    truncated,
+    sources,
+    ...(answer === undefined ? {} : { answer }),
+  }
+}
+
+function webFetchMetaOf(call, status, acp) {
+  if (status === 'failed') return null
+  const raw = call.rawOutput !== null && typeof call.rawOutput === 'object' && !Array.isArray(call.rawOutput)
+    ? call.rawOutput
+    : undefined
+  const url = firstString(raw?.url, call.url)
+  if (url === undefined) return null
+  const text = resultTextOf(call)
+  const parsedHttp = /^HTTP\/[\d.]+\s+(\d{3})\b/mu.exec(text)
+  const statusCode = integer(raw?.statusCode ?? raw?.status_code ?? raw?.status)
+    ?? (parsedHttp !== null ? Number(parsedHttp[1]) : 200)
+  return {
+    acp,
+    url,
+    statusCode,
+    truncated: textTruncated(raw, text),
+  }
 }
 
 /** The human result text: ACP text blocks, else a compact rawOutput rendering. */
@@ -279,9 +513,10 @@ export function presentToolResult(toolCall, options = {}) {
       if (exitCode !== undefined && !/\n\[(exit code|killed by signal): [^\]\n]+\]$/u.test(output)) {
         output = `${output}\n[exit code: ${exitCode}]`
       }
+      const resolvedCwd = resolvedBashCwd(call, cwd)
       return {
         content: [{ type: 'text', text: output }],
-        meta: { acp, ...(cwd === '' ? {} : { cwd }) },
+        meta: { acp, ...(resolvedCwd === undefined ? {} : { cwd: resolvedCwd }) },
       }
     }
     case 'read': {
@@ -290,7 +525,17 @@ export function presentToolResult(toolCall, options = {}) {
       const body = envelope === null ? call.text : envelope[2]
       const path = envelope === null ? call.path : firstString(envelope[1], call.path)
       if (path === undefined) return null
-      const lines = body.split('\n').map((text, index) => ({ number: index + 1, text }))
+      const raw = call.rawOutput !== null && typeof call.rawOutput === 'object' && !Array.isArray(call.rawOutput)
+        ? call.rawOutput
+        : undefined
+      const offset = positiveInteger(raw?.offset ?? raw?.startLine ?? raw?.start_line)
+        ?? positiveInteger(call.args.offset ?? call.args.line ?? call.args.startLine)
+        ?? 1
+      const lines = body.split('\n').map((text, index) => ({ number: offset + index, text }))
+      const totalLines = Math.max(
+        positiveInteger(raw?.totalLines ?? raw?.total_lines ?? raw?.numLines) ?? 0,
+        offset + lines.length - 1,
+      )
       const absolute = absolutePath(cwd, path)
       return {
         content: [{
@@ -302,12 +547,38 @@ export function presentToolResult(toolCall, options = {}) {
         meta: {
           acp,
           path: absolute ?? path,
-          offset: 1,
-          totalLines: lines.length,
+          offset,
+          totalLines,
           lines: lines.slice(0, 200),
           ...(languageForPath(path) === undefined ? {} : { lang: languageForPath(path) }),
         },
       }
+    }
+    case 'grep': {
+      const text = settledText(call, status)
+      const meta = status === 'failed' ? null : grepMetaOf(call, cwd, acp)
+      if (meta !== null) return { content: [{ type: 'text', text }], meta }
+      const abs = absolutePath(cwd, call.path)
+      return { content: [{ type: 'text', text }], meta: { acp, ...(abs === undefined ? {} : { path: abs }) } }
+    }
+    case 'glob': {
+      const text = settledText(call, status)
+      const meta = status === 'failed' ? null : globMetaOf(call, cwd, acp)
+      if (meta !== null) return { content: [{ type: 'text', text }], meta }
+      const abs = absolutePath(cwd, call.path)
+      return { content: [{ type: 'text', text }], meta: { acp, ...(abs === undefined ? {} : { path: abs }) } }
+    }
+    case 'web_search': {
+      const text = settledText(call, status)
+      const meta = status === 'failed' ? null : webSearchMetaOf(call, status, acp)
+      if (meta !== null) return { content: [{ type: 'text', text }], meta }
+      return { content: [{ type: 'text', text }], meta: { acp } }
+    }
+    case 'web_fetch': {
+      const text = settledText(call, status)
+      const meta = webFetchMetaOf(call, status, acp)
+      if (meta !== null) return { content: [{ type: 'text', text }], meta }
+      return { content: [{ type: 'text', text }], meta: { acp } }
     }
     case 'write':
     case 'edit': {
@@ -326,11 +597,11 @@ export function presentToolResult(toolCall, options = {}) {
         const envelope = READ_ENVELOPE.exec(call.text)
         if (envelope !== null) meta.diffs = [{ path: call.path, oldText: null, newText: envelope[2] }]
       }
-      const text = resultTextOf(call) !== '' ? resultTextOf(call) : status === 'failed' ? 'failed' : 'completed'
+      const text = settledText(call, status)
       return { content: [{ type: 'text', text }], meta }
     }
     default: {
-      const text = resultTextOf(call) !== '' ? resultTextOf(call) : status === 'failed' ? 'failed' : 'completed'
+      const text = settledText(call, status)
       const absolute = absolutePath(cwd, call.path)
       return { content: [{ type: 'text', text }], meta: { acp, ...(absolute === undefined ? {} : { path: absolute }) } }
     }

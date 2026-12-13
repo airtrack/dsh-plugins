@@ -110,28 +110,60 @@ async function endpoint(handler) {
   }
 }
 
-/** Wrap `sessionController.prompt`/`cancel`/`selectModel` for ACP sessions. */
-function installSessionGuards(scope, manager) {
+/** Attach a gateway error code when surfacing guard rejections. */
+function guardError(code, message) {
+  const error = new Error(message)
+  error.code = code
+  return error
+}
+
+/** Wrap `sessionController.create`/`prompt`/`cancel`/`selectModel` for ACP sessions. */
+function installSessionGuards(scope, manager, ready = Promise.resolve()) {
   const holder = scope.ctx ?? scope
   const traced = holder.get?.('sessionController') ?? holder.sessionController
   const raw = traced?.[Symbol.for('cordis.original')] ?? traced
   if (raw === undefined || typeof raw.prompt !== 'function') return
 
-  const original = {
-    prompt: raw.prompt,
-    cancel: raw.cancel,
-    selectModel: raw.selectModel,
+  const guardedKeys = ['prompt', 'cancel', 'selectModel']
+  if (typeof raw.create === 'function') guardedKeys.push('create')
+
+  const original = {}
+  const saved = {}
+  for (const key of guardedKeys) {
+    original[key] = raw[key]
+    saved[key] = Object.getOwnPropertyDescriptor(raw, key)
   }
-  const saved = {
-    prompt: Object.getOwnPropertyDescriptor(raw, 'prompt'),
-    cancel: Object.getOwnPropertyDescriptor(raw, 'cancel'),
-    selectModel: Object.getOwnPropertyDescriptor(raw, 'selectModel'),
+
+  if (typeof original.create === 'function') {
+    raw.create = async function (request, ...rest) {
+      if (request?.sessionId !== undefined) {
+        await ready
+        await manager.syncMappings()
+        if (manager.has(request.sessionId)) {
+          // A blank session already bound to an ACP agent must not be reused
+          // as a native session; omitting sessionId forces a freshly minted one.
+          const { sessionId: _ignored, ...freshRequest } = request
+          return original.create.call(this, freshRequest, ...rest)
+        }
+      }
+      return original.create.call(this, request, ...rest)
+    }
   }
 
   raw.prompt = async function (request, signal) {
+    signal?.throwIfAborted?.()
+    await ready
+    await manager.syncMappings()
+    signal?.throwIfAborted?.()
     if (!manager.has(request.sessionId)) return original.prompt.call(this, request, signal)
+    if (manager.isArchived(request.sessionId)) {
+      throw guardError('session/archived', 'this session is archived and must be unarchived before running')
+    }
+    if (await manager.hasPromptRequest(request.sessionId, request.requestId)) {
+      return { accepted: true }
+    }
     const text = promptText(request.content)
-    if (text === '') throw new Error('this ACP agent accepts text prompts only')
+    if (text === '') throw guardError('session/attachment-invalid', 'this ACP agent accepts text prompts only')
     await manager.prompt(request.sessionId, text, { requestId: request.requestId })
     return { accepted: true }
   }
@@ -141,14 +173,16 @@ function installSessionGuards(scope, manager) {
     return { accepted: true }
   }
   raw.selectModel = async function (request) {
+    await ready
+    await manager.syncMappings()
     if (manager.has(request.sessionId)) {
-      throw new Error('select the model through the ACP agent control instead')
+      throw guardError('session/agent-busy', 'select the model through the ACP agent control instead')
     }
     return original.selectModel.call(this, request)
   }
 
   scope.effect(() => () => {
-    for (const key of ['prompt', 'cancel', 'selectModel']) {
+    for (const key of guardedKeys) {
       const descriptor = saved[key]
       if (descriptor === undefined) delete raw[key]
       else Object.defineProperty(raw, key, descriptor)
@@ -177,7 +211,7 @@ export function apply(ctx, config = {}) {
     logger?.warn?.(`acp-client: configuration failed to load: ${error?.message ?? error}`)
   })
 
-  ctx.effect(() => () => { void manager.dispose() }, 'acp-client: dispose')
+  ctx.effect(() => () => manager.dispose(), 'acp-client: dispose')
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
@@ -202,10 +236,16 @@ export function apply(ctx, config = {}) {
             result = await endpoint(async () => ({ ok: true, ...await manager.saveConfig(body.agents) }))
             break
           case 'GET /sessions':
-            result = await endpoint(async () => ({ ok: true, ...manager.sessionsView() }))
+            result = await endpoint(async () => {
+              await manager.syncMappings()
+              return { ok: true, ...manager.sessionsView() }
+            })
             break
           case 'GET /state':
-            result = await endpoint(async () => ({ ok: true, state: manager.stateView(String(url.searchParams.get('sessionId') ?? '')) }))
+            result = await endpoint(async () => {
+              await manager.syncMappings()
+              return { ok: true, state: manager.stateView(String(url.searchParams.get('sessionId') ?? '')) }
+            })
             break
           case 'POST /attach':
             result = await endpoint(async () => ({
@@ -289,5 +329,5 @@ export function apply(ctx, config = {}) {
     },
   }), 'acp-client: routes')
 
-  ctx.inject(['sessionController'], scope => installSessionGuards(scope, manager))
+  ctx.inject(['sessionController'], scope => installSessionGuards(scope, manager, ready))
 }

@@ -17,13 +17,19 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { AcpConnection, AcpError, permissionResponse, readTextFileWithin, writeTextFileWithin } from './acp.js'
 import { presentToolCall, presentToolResult } from './tool-presentation.js'
 
 const PLUGIN_ID = 'acp-client'
 const TOOL_NAME = 'acp'
+
+/** Capabilities advertised during ACP `initialize`. */
+const CLIENT_CAPABILITIES = {
+  fs: { readTextFile: true, writeTextFile: true },
+  session: { configOptions: { boolean: {} } },
+}
 
 /**
  * Proxy every external agent receives by default. Local agents that must talk
@@ -39,6 +45,61 @@ const DEFAULT_AGENT_PROXY = 'http://127.0.0.1:58080'
  * prompt after `session/cancel`; the user still needs an escape hatch.
  */
 const CANCEL_SETTLE_TIMEOUT_MS = 10_000
+const SESSION_LOCK_TIMEOUT_MS = 3_000
+const SESSION_LOCK_STALE_MS = 10_000
+const DETACHED_TOMBSTONE_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const TITLE_OSC_SEQUENCE = /(?:\u001B\]|\u009D)(?:(?!\u0007|\u001B\\)[\s\S])*(?:\u0007|\u001B\\|$)/gu
+const TITLE_CSI_SEQUENCE = /(?:\u001B\[|\u009B)[0-?]*[ -/]*[@-~]/gu
+const TITLE_ESC_SEQUENCE = /\u001B[@-_]/gu
+const TITLE_CONTROL_CHARACTER = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/gu
+const TITLE_DIRECTIONAL_CONTROL = /[\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/gu
+
+/**
+ * Strip terminal/bidirectional controls and collapse whitespace, then truncate
+ * within `maxBytes` UTF-8 bytes without splitting a Unicode code point.
+ */
+function normalizeTitleText(input, maxBytes = 200) {
+  const cleaned = String(input ?? '')
+    .replace(TITLE_OSC_SEQUENCE, '')
+    .replace(TITLE_CSI_SEQUENCE, '')
+    .replace(TITLE_ESC_SEQUENCE, '')
+    .replace(TITLE_CONTROL_CHARACTER, '')
+    .replace(TITLE_DIRECTIONAL_CONTROL, '')
+    .replace(/\s+/gu, ' ')
+    .trim()
+  if (cleaned === '' || Buffer.byteLength(cleaned, 'utf8') <= maxBytes) return cleaned
+  let used = 0
+  let out = ''
+  for (const ch of cleaned) {
+    const bytes = Buffer.byteLength(ch, 'utf8')
+    if (used + bytes > maxBytes) break
+    out += ch
+    used += bytes
+  }
+  return out.trimEnd()
+}
+
+let scopeTargetResolver
+let scopeTargetLoaded = false
+
+/**
+ * Build a routing carrier for `agent/turn-stopping` that reaches root-level
+ * observers (such as `workspace-changes`) without waking `agent.ctx`-scoped
+ * listeners belonging to the dormant native loop.
+ */
+async function turnStoppingCarrier(session) {
+  if (!scopeTargetLoaded) {
+    scopeTargetLoaded = true
+    try {
+      const mod = await import('@deepseek-ai/dsh-scope')
+      if (typeof mod?.scopeTarget === 'function') scopeTargetResolver = mod.scopeTarget
+    } catch {
+      // Standalone unit tests may omit `@deepseek-ai/dsh-scope`.
+    }
+  }
+  const stub = { session }
+  return scopeTargetResolver !== undefined ? scopeTargetResolver(stub, undefined) : stub
+}
 
 /** Compose the child environment: proxy defaults first, then the agent's own entries. */
 export function agentEnvironment(env = {}) {
@@ -129,6 +190,32 @@ function streamRecord(type, chunks, index) {
 const LIVE_REASONING_BLOCK = 0
 const LIVE_TEXT_BLOCK = 1
 
+/** Text (or placeholder) extracted from one ACP content block. */
+function chunkTextOf(content) {
+  if (content === null || typeof content !== 'object') return ''
+  if (content.type === 'text') return String(content.text ?? '')
+  if (content.type === 'image') return `[image: ${content.mimeType ?? 'unknown'}]`
+  if (content.type === 'audio') return `[audio: ${content.mimeType ?? 'unknown'}]`
+  if (content.type === 'resource_link') return `[resource: ${content.name ?? content.uri ?? 'link'}]`
+  if (content.type === 'resource') {
+    const resource = content.resource
+    if (typeof resource?.text === 'string' && resource.text !== '') return resource.text
+    return `[resource: ${resource?.uri ?? 'embedded'}]`
+  }
+  return ''
+}
+
+/** Merge an incremental ACP update onto a stored tool call without clobbering fields with `undefined`. */
+function mergeToolCall(base, update) {
+  const merged = { ...(base ?? {}) }
+  if (update !== null && typeof update === 'object') {
+    for (const [key, value] of Object.entries(update)) {
+      if (value !== undefined) merged[key] = value
+    }
+  }
+  return merged
+}
+
 /**
  * One tool result content block from an ACP update's content list. Agents
  * differ in whether a content entry carries the `type: 'content'` tag, so a
@@ -218,9 +305,70 @@ function toolMeta(update) {
 
 /** Atomic JSON write. */
 async function writeJson(path, value) {
-  const temp = `${path}.${process.pid}.tmp`
+  const temp = `${path}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
   await writeFile(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 })
   await rename(temp, path)
+}
+
+/** Normalize one persisted session mapping entry, returning undefined if invalid. */
+function normalizeMappingEntry(dshSessionId, entry) {
+  if (entry === null || typeof entry !== 'object') return undefined
+  if (typeof entry.backendId !== 'string' || typeof entry.acpSessionId !== 'string') return undefined
+  // The configuration snapshot is what the composer displayed when
+  // this host last ran; the selections are the values the user chose.
+  // Both must survive a restart, because a fresh ACP process reports
+  // its own defaults until they are applied again.
+  const configOptions = normalizeConfigOptions(entry.configOptions)
+  const selections = normalizeSelections(entry.selections) ?? selectionsFromConfigOptions(configOptions)
+  const modes = normalizeModes(entry.modes) ?? modesFromConfigOptions(configOptions)
+  const modesExplicit = typeof entry.modesExplicit === 'boolean' ? entry.modesExplicit : undefined
+  const currentModeId = typeof entry.currentModeId === 'string' && entry.currentModeId !== ''
+    ? entry.currentModeId
+    : modes?.currentModeId
+  const modelOption = configOptions.find(option => option.category === 'model')
+  const derivedLabel = modelOption?.options?.find(option => option.value === modelOption.currentValue)?.name
+  const modelLabel = typeof entry.modelLabel === 'string' && entry.modelLabel !== ''
+    ? entry.modelLabel
+    : derivedLabel
+  const createdAt = typeof entry.createdAt === 'number' ? entry.createdAt : Date.now()
+  const updatedAt = typeof entry.updatedAt === 'number' ? entry.updatedAt : createdAt
+  return {
+    dshSessionId,
+    backendId: entry.backendId,
+    acpSessionId: entry.acpSessionId,
+    cwd: typeof entry.cwd === 'string' ? entry.cwd : '',
+    createdAt,
+    updatedAt,
+    configOptions,
+    ...(selections === undefined ? {} : { selections }),
+    ...(modes === null ? {} : { modes }),
+    ...(modesExplicit === undefined ? {} : { modesExplicit }),
+    ...(currentModeId === undefined ? {} : { currentModeId }),
+    ...(typeof modelLabel === 'string' && modelLabel !== '' ? { modelLabel } : {}),
+  }
+}
+
+/** Parse `sessions.json` content into normalized session and tombstone maps. */
+function parseSessionsStore(raw) {
+  const store = JSON.parse(raw)
+  if (store === null || typeof store !== 'object' || Array.isArray(store)) {
+    throw new Error('sessions.json must be a JSON object')
+  }
+  const sessions = new Map()
+  for (const [dshSessionId, entry] of Object.entries(store.sessions ?? {})) {
+    const normalized = normalizeMappingEntry(dshSessionId, entry)
+    if (normalized !== undefined) sessions.set(dshSessionId, normalized)
+  }
+  const detached = new Map()
+  const cutoff = Date.now() - DETACHED_TOMBSTONE_TTL_MS
+  if (store.detached !== null && typeof store.detached === 'object' && !Array.isArray(store.detached)) {
+    for (const [id, at] of Object.entries(store.detached)) {
+      if (typeof at === 'number' && Number.isFinite(at) && at >= cutoff) {
+        detached.set(id, at)
+      }
+    }
+  }
+  return { sessions, detached }
 }
 
 /** Validate one agent configuration entry. */
@@ -284,9 +432,17 @@ export class AcpManager {
   #dir
   #agentsPath
   #sessionsPath
+  #sessionsLockPath
   #agents = []
-  /** @type {Map<string, { dshSessionId: string, backendId: string, acpSessionId: string, cwd: string, createdAt: number }>} */
+  /** @type {Map<string, { dshSessionId: string, backendId: string, acpSessionId: string, cwd: string, createdAt: number, updatedAt?: number }>} */
   #mappings = new Map()
+  /** Tracks disk stat so concurrent DSH hosts pick up each other's mappings. */
+  #sessionsStat = { mtimeMs: -1, size: -1 }
+  /** Session ids created/updated in this process pending or authoritative over disk. */
+  #dirtyMappings = new Set()
+  /** Session ids explicitly detached by this process (tombstones across hosts). */
+  #detachedIds = new Map()
+  #syncPromise = undefined
   /** @type {Map<string, BackendRuntime>} */
   #runtimes = new Map()
   /** @type {Map<string, SessionRecord>} */
@@ -295,6 +451,8 @@ export class AcpManager {
   #hostSessions = new Map()
   /** Dormant harness-agent step guards, disposed with the attachment. */
   #guards = new Map()
+  /** Host lifecycle listeners (`agent/created`, `workspace/session-*`). */
+  #lifecycleDisposers = []
   #disposed = false
   /** Serialized mapping writes so overlapping preference saves cannot reorder. */
   #saveChain = Promise.resolve()
@@ -309,6 +467,7 @@ export class AcpManager {
     this.#dir = dir
     this.#agentsPath = join(dir, 'agents.json')
     this.#sessionsPath = join(dir, 'sessions.json')
+    this.#sessionsLockPath = `${this.#sessionsPath}.lock`
     this.#cancelSettleTimeoutMs = Number.isFinite(cancelSettleTimeoutMs) && cancelSettleTimeoutMs >= 0
       ? cancelSettleTimeoutMs
       : CANCEL_SETTLE_TIMEOUT_MS
@@ -330,42 +489,52 @@ export class AcpManager {
       this.#logger.warn(`acp-client: agents.json is invalid, starting empty: ${error.message}`)
       this.#agents = []
     }
-    try {
-      const store = JSON.parse(await readFile(this.#sessionsPath, 'utf8'))
-      for (const [dshSessionId, entry] of Object.entries(store.sessions ?? {})) {
-        if (entry === null || typeof entry !== 'object') continue
-        if (typeof entry.backendId !== 'string' || typeof entry.acpSessionId !== 'string') continue
-        // The configuration snapshot is what the composer displayed when
-        // this host last ran; the selections are the values the user chose.
-        // Both must survive a restart, because a fresh ACP process reports
-        // its own defaults until they are applied again.
-        const configOptions = normalizeConfigOptions(entry.configOptions)
-        const selections = normalizeSelections(entry.selections) ?? selectionsFromConfigOptions(configOptions)
-        const modes = normalizeModes(entry.modes) ?? modesFromConfigOptions(configOptions)
-        const currentModeId = typeof entry.currentModeId === 'string' && entry.currentModeId !== ''
-          ? entry.currentModeId
-          : modes?.currentModeId
-        const modelOption = configOptions.find(option => option.category === 'model')
-        const derivedLabel = modelOption?.options?.find(option => option.value === modelOption.currentValue)?.name
-        const modelLabel = typeof entry.modelLabel === 'string' && entry.modelLabel !== ''
-          ? entry.modelLabel
-          : derivedLabel
-        this.#mappings.set(dshSessionId, {
-          dshSessionId,
-          backendId: entry.backendId,
-          acpSessionId: entry.acpSessionId,
-          cwd: typeof entry.cwd === 'string' ? entry.cwd : '',
-          createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : Date.now(),
-          configOptions,
-          ...(selections === undefined ? {} : { selections }),
-          ...(modes === null ? {} : { modes }),
-          ...(currentModeId === undefined ? {} : { currentModeId }),
-          ...(typeof modelLabel === 'string' && modelLabel !== '' ? { modelLabel } : {}),
-        })
-      }
-    } catch {
-      this.#mappings.clear()
+    this.#mappings.clear()
+    this.#detachedIds.clear()
+    this.#dirtyMappings.clear()
+    const disk = await this.#readDiskSessions({ backupCorrupt: true })
+    this.#sessionsStat = disk.stat
+    if (!disk.corrupt) {
+      for (const [id, mapping] of disk.sessions) this.#mappings.set(id, mapping)
+      for (const [id, at] of disk.detached) this.#detachedIds.set(id, at)
     }
+    this.#installLifecycleHooks()
+    for (const id of this.#mappings.keys()) this.#installAgentGuard(id)
+  }
+
+  /**
+   * Refresh in-memory mappings if another DSH host updated `sessions.json` on disk.
+   * Uses `stat` mtime/size as an O(1) fast path when the file is unchanged.
+   */
+  async syncMappings() {
+    if (this.#disposed) return
+    if (this.#syncPromise !== undefined) {
+      await this.#syncPromise
+      return
+    }
+    this.#syncPromise = (async () => {
+      let info
+      try {
+        info = await stat(this.#sessionsPath)
+      } catch (error) {
+        if (error?.code === 'ENOENT') {
+          this.#sessionsStat = { mtimeMs: -1, size: -1 }
+          return
+        }
+        return
+      }
+      if (info.mtimeMs === this.#sessionsStat.mtimeMs && info.size === this.#sessionsStat.size) {
+        return
+      }
+      const disk = await this.#readDiskSessions({ backupCorrupt: false })
+      if (disk.corrupt || !disk.exists) return
+      this.#mergeDiskState(disk.sessions, disk.detached)
+      this.#sessionsStat = disk.stat
+      for (const id of this.#mappings.keys()) this.#installAgentGuard(id)
+    })().finally(() => {
+      this.#syncPromise = undefined
+    })
+    await this.#syncPromise
   }
 
   /** Backend configuration, safe for the settings page (the caller is the owner). */
@@ -437,9 +606,109 @@ export class AcpManager {
     return { sessions, backends: this.backendsView() }
   }
 
+  /**
+   * Read persisted events for a cold session from `sessionData` or
+   * `sessionPersistence`. Returns `undefined` if the session is unpersisted.
+   */
+  async #readPersistedEvents(sessionId) {
+    const isNotFound = (error) => {
+      const code = error?.code
+      return error?.name === 'SessionPersistenceNotFoundError'
+        || code === 'ENOENT'
+        || code === 'SESSION_PERSISTENCE_NOT_FOUND'
+        || code === 'SESSION_DATA_NOT_FOUND'
+        || code === 'SESSION_QUERY_SESSION_NOT_FOUND'
+        || /not found/iu.test(String(error?.message ?? ''))
+    }
+    const sessionData = this.#ctx.get?.('sessionData')
+    if (sessionData !== undefined && typeof sessionData.open === 'function') {
+      let data
+      try {
+        data = await sessionData.open(sessionId, { mode: 'read' })
+      } catch (error) {
+        if (isNotFound(error)) return undefined
+        throw error
+      }
+      try {
+        if (data.isEmpty === true) return []
+        if (typeof data.readEvents === 'function') return await data.readEvents(0)
+        if (typeof data.snapshotEvents === 'function') return data.snapshotEvents(0)
+        return []
+      } finally {
+        await data.close?.().catch(() => {})
+      }
+    }
+    const persistence = this.#ctx.get?.('sessionPersistence')
+    if (persistence !== undefined && typeof persistence.open === 'function') {
+      let handle
+      try {
+        handle = await persistence.open(sessionId, 'read')
+      } catch (error) {
+        if (isNotFound(error)) return undefined
+        throw error
+      }
+      try {
+        const read = await handle.read(0)
+        return read.events ?? []
+      } finally {
+        await handle.close?.().catch(() => {})
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * Check whether a prompt with `requestId` was already recorded for this
+   * session so idempotent gateway retries do not duplicate user messages.
+   */
+  async hasPromptRequest(sessionId, requestId) {
+    if (typeof requestId !== 'string' || requestId === '') return false
+    const record = this.#records.get(sessionId)
+    if (record?.seenRequestIds?.has(requestId)) return true
+    const scan = (events) => {
+      for (const event of events) {
+        if (event.type === 'user/message' && event.data?.source?.rpcId === requestId) return true
+      }
+      return false
+    }
+    const session = this.#ctx.sessions.get(sessionId)
+    if (session !== undefined) {
+      if (typeof session.readEvents === 'function' && scan(await session.readEvents(0))) return true
+      if (typeof session.snapshotEvents === 'function' && scan(session.snapshotEvents())) return true
+      return false
+    }
+    try {
+      const persisted = await this.#readPersistedEvents(sessionId)
+      return persisted !== undefined && scan(persisted)
+    } catch {
+      return false
+    }
+  }
+
   /** Whether one DSH session is an ACP session. */
   has(sessionId) {
     return this.#mappings.has(sessionId)
+  }
+
+  /** Whether one DSH session is currently archived in the workspace registry. */
+  isArchived(sessionId) {
+    const registry = this.#ctx.get?.('workspaceRegistry')
+    const archived = registry?.archivedSessionIds
+    return Array.isArray(archived) && archived.includes(sessionId)
+  }
+
+  /**
+   * Check whether a cold (not yet loaded in `ctx.sessions`) session already
+   * recorded at least one turn in durable storage.
+   */
+  async #persistedHasTurn(sessionId) {
+    const events = await this.#readPersistedEvents(sessionId)
+    if (events === undefined) return false
+    for (const event of events) {
+      if (event.type === 'turn/start') return true
+      if (event.type === 'turn/end' && (Number(event.data?.turn) || 0) > 0) return true
+    }
+    return false
   }
 
   /**
@@ -449,7 +718,9 @@ export class AcpManager {
    */
   async attach(sessionId, backendId) {
     if (this.#disposed) throw new Error('ACP manager is disposed')
+    await this.syncMappings()
     if (this.#mappings.has(sessionId)) throw new Error('this session already uses an ACP agent')
+    if (this.isArchived(sessionId)) throw new Error('an ACP agent cannot be attached to an archived session')
     const agentCfg = this.#agents.find(agent => agent.id === backendId && agent.enabled)
     if (agentCfg === undefined) throw new Error(`unknown ACP agent "${backendId}"`)
 
@@ -472,21 +743,28 @@ export class AcpManager {
       throw error
     }
 
+    const now = Date.now()
     const mapping = {
       dshSessionId: sessionId,
       backendId,
       acpSessionId: String(created.sessionId),
       cwd,
-      createdAt: Date.now(),
+      createdAt: now,
+      updatedAt: now,
     }
+    this.#detachedIds.delete(sessionId)
     this.#mappings.set(sessionId, mapping)
+    this.#dirtyMappings.add(sessionId)
     await this.#saveMappings()
 
     const record = this.#recordFor(mapping)
     record.configOptions = normalizeConfigOptions(created.configOptions)
-    record.modes = normalizeModes(created.modes) ?? modesFromConfigOptions(record.configOptions)
+    const explicitModes = normalizeModes(created.modes)
+    record.modesExplicit = explicitModes !== null
+    record.modes = explicitModes ?? modesFromConfigOptions(record.configOptions)
     if (record.modes !== null && record.modes !== undefined) {
       mapping.modes = record.modes
+      mapping.modesExplicit = record.modesExplicit
       record.currentModeId = record.modes.currentModeId
       mapping.currentModeId = record.currentModeId
     }
@@ -499,8 +777,11 @@ export class AcpManager {
     runtime.sessions.add(record.acpSessionId)
     mapping.configOptions = record.configOptions
     mapping.modelLabel = record.currentModelLabel
+    mapping.updatedAt = Date.now()
     if (record.selections !== undefined) mapping.selections = record.selections
+    this.#dirtyMappings.add(sessionId)
     await this.#saveMappings()
+    await this.#ctx.sessions.flush(session).catch(() => {})
     this.#installAgentGuard(sessionId)
     this.#logger.info(`acp-client: attached "${agentCfg.name}" to session ${sessionId} (${created.sessionId})`)
     return this.stateView(sessionId)
@@ -508,10 +789,17 @@ export class AcpManager {
 
   /** Detach a still-blank session and return it to the native agent. */
   async detach(sessionId) {
+    await this.syncMappings()
     const mapping = this.#mappings.get(sessionId)
     if (mapping === undefined) throw new Error('the session does not use an ACP agent')
     const session = this.#ctx.sessions.get(sessionId)
-    if (session !== undefined && this.#ctx.agents.turnBoundaryOf(session).lastTurn !== 0) {
+    const hasStartedTurn = session !== undefined
+      ? (() => {
+        const boundary = this.#ctx.agents.turnBoundaryOf(session)
+        return boundary.lastTurn !== 0 || boundary.openTurnStartSeq !== null
+      })()
+      : await this.#persistedHasTurn(sessionId)
+    if (hasStartedTurn) {
       throw new Error('an ACP agent can only be detached before the first turn')
     }
     const record = this.#records.get(sessionId)
@@ -526,6 +814,8 @@ export class AcpManager {
     this.#guards.delete(sessionId)
     this.#records.delete(sessionId)
     this.#mappings.delete(sessionId)
+    this.#dirtyMappings.delete(sessionId)
+    this.#detachedIds.set(sessionId, Date.now())
     await this.#saveMappings()
     return this.stateView(sessionId)
   }
@@ -604,8 +894,13 @@ export class AcpManager {
    * @param {{ requestId?: string }} [meta]
    */
   async prompt(sessionId, text, meta = {}) {
+    await this.syncMappings()
     const mapping = this.#mappings.get(sessionId)
     if (mapping === undefined) throw new Error('the session does not use an ACP agent')
+    if (this.isArchived(sessionId)) throw new Error('this session is archived and must be unarchived before running')
+    if (await this.hasPromptRequest(sessionId, meta.requestId)) {
+      return { accepted: true, deduplicated: true, sessionId }
+    }
     const content = String(text ?? '').trim()
     if (content === '') throw new Error('prompt is empty')
     const record = this.#recordFor(mapping)
@@ -661,6 +956,10 @@ export class AcpManager {
         },
       }, { surfaceOp: 'append' })
       record.userMessageSeqs = [...(record.userMessageSeqs ?? []), userEvent.seq]
+      if (typeof meta.requestId === 'string' && meta.requestId !== '') {
+        record.seenRequestIds ??= new Set()
+        record.seenRequestIds.add(meta.requestId)
+      }
     } catch (error) {
       if (turnStarted) {
         try {
@@ -701,10 +1000,7 @@ export class AcpManager {
       // A pending permission would otherwise block the agent from settling
       // the cancelled prompt; withdraw it here so `session/cancel` can win.
       this.#abortNativeApprovals(record)
-      for (const permission of [...record.permissions.values()]) {
-        permission.resolve(permissionResponse(null))
-      }
-      record.permissions.clear()
+      this.#cancelInlinePermissions(record)
     }
     const runtime = this.#runtimes.get(mapping.backendId)
     if (runtime !== undefined && runtime.connection.alive) {
@@ -718,6 +1014,7 @@ export class AcpManager {
 
   /** Change one ACP configuration option. */
   async setConfigOption(sessionId, configId, value, type) {
+    await this.syncMappings()
     const mapping = this.#mappings.get(sessionId)
     if (mapping === undefined) throw new Error('the session does not use an ACP agent')
     const record = this.#recordFor(mapping)
@@ -763,26 +1060,18 @@ export class AcpManager {
    * @param {string} modeId
    */
   async setMode(sessionId, modeId) {
+    await this.syncMappings()
     const mapping = this.#mappings.get(sessionId)
     if (mapping === undefined) throw new Error('the session does not use an ACP agent')
     if (modeId === '') throw new Error('a mode id is required')
     const record = this.#recordFor(mapping)
     // A cold session starts its agent here rather than refusing the click.
     const runtime = await this.#ensureRuntimeForRecord(record)
-    const modeOption = this.#modeOption(record)
-    try {
-      await runtime.connection.setMode({ sessionId: mapping.acpSessionId, modeId })
-    } catch (error) {
-      if (modeOption === undefined) throw error
-      const response = await runtime.connection.setConfigOption({
-        sessionId: mapping.acpSessionId,
-        configId: modeOption.id,
-        value: modeId,
-        ...(modeOption.type === 'boolean' ? { type: 'boolean' } : {}),
-      })
-      if (Array.isArray(response?.configOptions)) record.configOptions = normalizeConfigOptions(response.configOptions)
-      this.#note(record, `set_mode failed; used the mode config option instead: ${error?.message ?? error}`)
+    const how = await this.#applyMode(record, runtime, modeId)
+    if (how === 'fallback') {
+      this.#note(record, 'set_mode failed; used the mode config option instead')
     }
+    const modeOption = this.#modeOption(record)
     record.currentModeId = modeId
     if (record.modes !== null && record.modes !== undefined) record.modes.currentModeId = modeId
     this.#syncModeOption(record, modeId)
@@ -800,6 +1089,7 @@ export class AcpManager {
     const permission = record?.permissions.get(permissionId)
     if (permission === undefined) throw new Error('the permission request is no longer pending')
     record.permissions.delete(permissionId)
+    permission.cleanup?.()
     this.#note(record, `permission answered: ${optionId === null ? 'cancelled' : optionId}`)
     permission.resolve(permissionResponse(optionId))
     return { ok: true }
@@ -832,7 +1122,7 @@ export class AcpManager {
     })
     try {
       await connection.start()
-      await connection.initialize({ fs: { readTextFile: true, writeTextFile: true } })
+      await connection.initialize(CLIENT_CAPABILITIES)
       return {
         ok: true,
         agentInfo: connection.agentInfo ?? null,
@@ -848,10 +1138,18 @@ export class AcpManager {
   /** Close every process and release custom-loaded sessions. */
   async dispose() {
     this.#disposed = true
+    for (const dispose of this.#lifecycleDisposers.splice(0)) {
+      try { dispose?.() } catch { /* already disposed */ }
+    }
+    for (const dispose of this.#guards.values()) {
+      try { dispose?.() } catch { /* already disposed */ }
+    }
+    this.#guards.clear()
     for (const [, record] of this.#records) this.#abortNativeApprovals(record)
     for (const id of [...this.#runtimes.keys()]) await this.#retireRuntime(id).catch(() => {})
     for (const [, entry] of this.#hostSessions) {
       try { entry.detach() } catch { /* already detached */ }
+      await entry.data?.close?.().catch(() => {})
       await entry.handle?.close().catch(() => {})
     }
     this.#hostSessions.clear()
@@ -877,6 +1175,7 @@ export class AcpManager {
       status: 'idle',
       configOptions,
       modes,
+      modesExplicit: typeof mapping.modesExplicit === 'boolean' ? mapping.modesExplicit : undefined,
       currentModeId: mapping.currentModeId ?? modes?.currentModeId,
       currentModelLabel: mapping.modelLabel ?? null,
       selections: normalizeSelections(mapping.selections) ?? selectionsFromConfigOptions(configOptions),
@@ -915,11 +1214,164 @@ export class AcpManager {
     throw new Error('the session has no working directory')
   }
 
+  async #withSessionsLock(fn) {
+    const deadline = Date.now() + SESSION_LOCK_TIMEOUT_MS
+    let lockHandle
+    while (true) {
+      try {
+        lockHandle = await open(this.#sessionsLockPath, 'wx', 0o600)
+        break
+      } catch (error) {
+        if (error?.code !== 'EEXIST') throw error
+        const lockStat = await stat(this.#sessionsLockPath).catch(() => undefined)
+        if (lockStat !== undefined && Date.now() - lockStat.mtimeMs > SESSION_LOCK_STALE_MS) {
+          await unlink(this.#sessionsLockPath).catch(() => {})
+          continue
+        }
+        if (Date.now() >= deadline) {
+          throw new Error('timed out waiting for ACP sessions.json lock')
+        }
+        await new Promise(resolve => setTimeout(resolve, 25))
+      }
+    }
+    try {
+      return await fn()
+    } finally {
+      await lockHandle.close().catch(() => {})
+      await unlink(this.#sessionsLockPath).catch(() => {})
+    }
+  }
+
+  async #readDiskSessions({ backupCorrupt }) {
+    let info
+    try {
+      info = await stat(this.#sessionsPath)
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        return {
+          exists: false,
+          corrupt: false,
+          stat: { mtimeMs: -1, size: -1 },
+          sessions: new Map(),
+          detached: new Map(),
+        }
+      }
+      this.#logger.warn(`acp-client: failed to stat ${this.#sessionsPath}: ${error?.message ?? error}`)
+      return { exists: true, corrupt: true, stat: { mtimeMs: -1, size: -1 }, sessions: new Map(), detached: new Map() }
+    }
+    try {
+      const raw = await readFile(this.#sessionsPath, 'utf8')
+      const { sessions, detached } = parseSessionsStore(raw)
+      return {
+        exists: true,
+        corrupt: false,
+        stat: { mtimeMs: info.mtimeMs, size: info.size },
+        sessions,
+        detached,
+      }
+    } catch (error) {
+      this.#logger.warn(`acp-client: failed to read ${this.#sessionsPath}: ${error?.message ?? error}`)
+      if (backupCorrupt) {
+        await copyFile(this.#sessionsPath, `${this.#sessionsPath}.corrupt-${Date.now()}`).catch(() => {})
+      }
+      return { exists: true, corrupt: true, stat: { mtimeMs: info.mtimeMs, size: info.size }, sessions: new Map(), detached: new Map() }
+    }
+  }
+
+  #mergeDiskState(diskSessions, diskDetached) {
+    const cutoff = Date.now() - DETACHED_TOMBSTONE_TTL_MS
+    for (const [id, at] of this.#detachedIds) {
+      if (at < cutoff) this.#detachedIds.delete(id)
+    }
+    for (const [id, diskAt] of diskDetached) {
+      const localMapping = this.#mappings.get(id)
+      const localStamp = localMapping !== undefined ? (localMapping.updatedAt ?? localMapping.createdAt ?? 0) : -1
+      if (localStamp > diskAt || this.#dirtyMappings.has(id)) {
+        // Re-attached or modified more recently in this process; discard older tombstone.
+        continue
+      }
+      const prevDetach = this.#detachedIds.get(id) ?? 0
+      if (diskAt > prevDetach) this.#detachedIds.set(id, diskAt)
+      if (localMapping !== undefined) {
+        const record = this.#records.get(id)
+        if (record === undefined || !record.running) {
+          this.#mappings.delete(id)
+          this.#records.delete(id)
+          this.#guards.get(id)?.()
+          this.#guards.delete(id)
+        }
+      }
+    }
+    for (const [id, diskEntry] of diskSessions) {
+      const diskStamp = diskEntry.updatedAt ?? diskEntry.createdAt ?? 0
+      const detachedAt = this.#detachedIds.get(id)
+      if (detachedAt !== undefined) {
+        if (detachedAt >= diskStamp) continue
+        // Re-attached after the tombstone.
+        this.#detachedIds.delete(id)
+      }
+      const local = this.#mappings.get(id)
+      if (local === undefined) {
+        this.#mappings.set(id, diskEntry)
+        continue
+      }
+      if (this.#dirtyMappings.has(id)) continue
+      const localStamp = local.updatedAt ?? local.createdAt ?? 0
+      if (diskStamp > localStamp) {
+        this.#mappings.set(id, diskEntry)
+        const record = this.#records.get(id)
+        if (record !== undefined && !record.running && record.connecting === undefined) {
+          record.acpSessionId = diskEntry.acpSessionId
+          record.cwd = diskEntry.cwd
+          record.configOptions = diskEntry.configOptions
+          record.modes = diskEntry.modes ?? modesFromConfigOptions(diskEntry.configOptions)
+          record.modesExplicit = diskEntry.modesExplicit
+          record.currentModeId = diskEntry.currentModeId ?? record.modes?.currentModeId
+          record.currentModelLabel = diskEntry.modelLabel ?? null
+          record.selections = diskEntry.selections ?? selectionsFromConfigOptions(diskEntry.configOptions)
+        }
+      }
+    }
+  }
+
   async #saveMappings() {
     const write = async () => {
-      const sessions = {}
-      for (const [id, mapping] of this.#mappings) sessions[id] = { ...mapping }
-      await writeJson(this.#sessionsPath, { sessions })
+      await mkdir(this.#dir, { recursive: true, mode: 0o700 })
+      await this.#withSessionsLock(async () => {
+        const savedTimestamps = new Map()
+        for (const id of this.#dirtyMappings) {
+          const entry = this.#mappings.get(id)
+          if (entry !== undefined) savedTimestamps.set(id, entry.updatedAt ?? entry.createdAt ?? 0)
+        }
+        const disk = await this.#readDiskSessions({ backupCorrupt: true })
+        if (!disk.corrupt) {
+          this.#mergeDiskState(disk.sessions, disk.detached)
+        }
+        const sessions = {}
+        for (const [id, mapping] of this.#mappings) {
+          sessions[id] = { ...mapping }
+          const stamp = mapping.updatedAt ?? mapping.createdAt ?? 0
+          const detachedAt = this.#detachedIds.get(id)
+          if (detachedAt !== undefined && stamp >= detachedAt) this.#detachedIds.delete(id)
+        }
+        const detached = {}
+        const cutoff = Date.now() - DETACHED_TOMBSTONE_TTL_MS
+        for (const [id, at] of this.#detachedIds) {
+          if (at >= cutoff && !this.#mappings.has(id)) detached[id] = at
+        }
+        const payload = Object.keys(detached).length > 0 ? { sessions, detached } : { sessions }
+        await writeJson(this.#sessionsPath, payload)
+        const info = await stat(this.#sessionsPath).catch(() => undefined)
+        if (info !== undefined) {
+          this.#sessionsStat = { mtimeMs: info.mtimeMs, size: info.size }
+        }
+        for (const [id, savedAt] of savedTimestamps) {
+          const current = this.#mappings.get(id)
+          if (current === undefined || (current.updatedAt ?? current.createdAt ?? 0) <= savedAt) {
+            this.#dirtyMappings.delete(id)
+          }
+        }
+      })
     }
     const next = this.#saveChain.then(write, write)
     this.#saveChain = next.catch(() => {})
@@ -960,18 +1412,30 @@ export class AcpManager {
   }
 
   /** Copy the record's configuration state onto its durable mapping. */
-  #updateMappingPreferences(record) {
+  #updateMappingPreferences(record, { allowEmptyConfig = false } = {}) {
     const mapping = this.#mappings.get(record.dshSessionId)
     if (mapping === undefined) return
-    mapping.configOptions = record.configOptions
-    mapping.modelLabel = record.currentModelLabel ?? null
-    mapping.modes = record.modes ?? undefined
-    mapping.currentModeId = record.currentModeId
+    if (record.configOptions.length > 0 || allowEmptyConfig) {
+      mapping.configOptions = record.configOptions
+    }
+    if (record.currentModelLabel !== null && record.currentModelLabel !== undefined) {
+      mapping.modelLabel = record.currentModelLabel
+    } else if (allowEmptyConfig) {
+      mapping.modelLabel = null
+    }
+    if (record.modes !== undefined && record.modes !== null) {
+      mapping.modes = record.modes
+    }
+    if (record.modesExplicit === undefined) delete mapping.modesExplicit
+    else mapping.modesExplicit = record.modesExplicit
+    if (record.currentModeId !== undefined) mapping.currentModeId = record.currentModeId
     if (record.selections !== undefined && Object.keys(record.selections).length > 0) {
       mapping.selections = record.selections
-    } else {
+    } else if (allowEmptyConfig) {
       delete mapping.selections
     }
+    mapping.updatedAt = Date.now()
+    this.#dirtyMappings.add(record.dshSessionId)
   }
 
   async #ensureRuntimeById(backendId) {
@@ -1008,7 +1472,7 @@ export class AcpManager {
       this.#wire(runtime)
       runtime.ready = (async () => {
         await connection.start()
-        await connection.initialize({ fs: { readTextFile: true, writeTextFile: true } })
+        await connection.initialize(CLIENT_CAPABILITIES)
       })()
       try {
         await runtime.ready
@@ -1039,7 +1503,7 @@ export class AcpManager {
         if (record.running) void this.#finishTurnWithError(record, runtime.lastError, record.pendingTurn)
       }
     })
-    connection.onRequest('session/request_permission', params => this.#askPermission(params))
+    connection.onRequest('session/request_permission', (params, context) => this.#askPermission(params, context))
     connection.onRequest('fs/read_text_file', async (params) => {
       const record = this.#recordByAcpSession(params?.sessionId)
       if (record === undefined) throw new AcpError('unknown session', { code: -32602 })
@@ -1103,8 +1567,7 @@ export class AcpManager {
     for (const [sessionId, record] of this.#records) {
       if (record.backendId === backendId) {
         this.#abortNativeApprovals(record)
-        for (const permission of [...record.permissions.values()]) permission.resolve(permissionResponse(null))
-        record.permissions.clear()
+        this.#cancelInlinePermissions(record)
         // Let the native approval audit pair settle before the turn closes;
         // otherwise a late `approval/decided` would land after `turn/end`.
         await this.#settleApprovals(record).catch(() => {})
@@ -1121,10 +1584,22 @@ export class AcpManager {
     await runtime.connection.shutdown().catch(() => {})
   }
 
-  async #askPermission(params) {
+  #cancelInlinePermissions(record) {
+    for (const permission of [...record.permissions.values()]) {
+      permission.cleanup?.()
+      permission.resolve(permissionResponse(null))
+    }
+    record.permissions.clear()
+  }
+
+  async #askPermission(params, context) {
+    const signal = context?.signal
+    if (signal?.aborted) throw new AcpError('request cancelled', { code: -32800 })
     const record = this.#recordByAcpSession(params?.sessionId)
     if (record === undefined) return { outcome: { outcome: 'cancelled' } }
-    if (record.closingTurn === true) return permissionResponse(null)
+    if (record.closingTurn === true || record.cancelRequested === true || record.replaying === true) {
+      return permissionResponse(null)
+    }
     const id = `permission-${randomUUID()}`
     const options = Array.isArray(params?.options) ? params.options : []
     const optionLabels = options.map(option => `${option.optionId}:${option.kind ?? '?'}`).join(', ')
@@ -1143,7 +1618,18 @@ export class AcpManager {
       this.#note(record, 'the agent offers no allow_once option; using the inline permission panel')
     } else {
       const entry = this.#startNativeApproval(record, params, approval, agent)
-      const outcome = await entry.settled
+      const onAbort = () => {
+        entry.controller.abort(new Error('the ACP permission request was cancelled'))
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      let outcome
+      try {
+        outcome = await entry.settled
+      } finally {
+        signal?.removeEventListener('abort', onAbort)
+      }
+      if (signal?.aborted) throw new AcpError('request cancelled', { code: -32800 })
+      if (record.closingTurn === true || record.cancelRequested === true) return permissionResponse(null)
       if (outcome !== 'unavailable') {
         const optionId = permissionOptionFor(options, outcome)
         this.#note(record, `permission ${outcome} -> ${optionId ?? 'cancelled'}`)
@@ -1153,13 +1639,17 @@ export class AcpManager {
       // remote scope): keep the request answerable in the inline panel.
       this.#note(record, 'native approval is unavailable; using the inline permission panel')
     }
-    return await new Promise((resolve) => {
-      record.permissions.set(id, { id, params, resolve })
-      // A prompt that ends while the decision is pending cancels the request.
-      record.cancelPermission = () => {
+    return await new Promise((resolve, reject) => {
+      const onAbort = () => {
         if (!record.permissions.delete(id)) return
-        resolve(permissionResponse(null))
+        this.#note(record, `permission ${id} cancelled by peer`)
+        reject(new AcpError('request cancelled', { code: -32800 }))
       }
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort)
+      }
+      record.permissions.set(id, { id, params, resolve, cleanup })
+      signal?.addEventListener('abort', onAbort, { once: true })
     })
   }
 
@@ -1233,25 +1723,27 @@ export class AcpManager {
       for (const entry of native) entry.controller.abort(new Error('the ACP turn ended'))
       await Promise.allSettled(native.map(entry => entry.settled))
     }
-    for (const permission of [...record.permissions.values()]) {
-      permission.resolve(permissionResponse(null))
-    }
-    record.permissions.clear()
+    this.#cancelInlinePermissions(record)
   }
 
   #onUpdate(runtime, params) {
     const record = this.#recordByAcpSession(params?.sessionId)
     if (record === undefined) return
     // Closing waits for native approvals to settle; late updates would append
-    // into a step that is already closed. A replayed session/load history has
-    // no open turn, so it is presentation-only and dropped here.
+    // into a step that is already closed.
     if (record.closingTurn === true) return
-    if (record.replaying === true) return
     const update = params.update
     if (update === null || typeof update !== 'object') return
     record.lastUpdateAt = Date.now()
     record.backgroundTasks ??= new Map()
     const kind = update.sessionUpdate
+    // During session/load replay, suppress historical transcript updates
+    // (DSH already holds the local log) while keeping session-level state.
+    if (record.replaying === true) {
+      if (kind === 'available_commands_update') record.commands = normalizeCommands(update.availableCommands)
+      else if (kind === 'usage_update') record.usage = { used: update.used ?? null, size: update.size ?? null, cost: update.cost ?? null }
+      return
+    }
     // ACP v1 has no background-task event. The agent advertises one through
     // the tool call's content; keep that hint for the composer and for the
     // local close message, without changing turn semantics here.
@@ -1266,9 +1758,11 @@ export class AcpManager {
     }
     try {
       switch (kind) {
-        case 'agent_message_chunk':
-          if (update.content?.type === 'text') this.#appendText(record, String(update.content.text ?? ''))
+        case 'agent_message_chunk': {
+          const text = chunkTextOf(update.content)
+          if (text !== '') this.#appendText(record, text)
           break
+        }
         case 'agent_thought_chunk':
           if (update.content?.type === 'text') this.#appendReasoning(record, String(update.content.text ?? ''))
           break
@@ -1292,7 +1786,7 @@ export class AcpManager {
           this.#writeModelSelection(record)
           this.#syncModeFromConfig(record)
           record.selections = selectionsFromConfigOptions(record.configOptions) ?? record.selections
-          this.#updateMappingPreferences(record)
+          this.#updateMappingPreferences(record, { allowEmptyConfig: true })
           void this.#saveMappings().catch(() => {})
           break
         case 'usage_update':
@@ -1547,7 +2041,10 @@ export class AcpManager {
       title: update.title ?? '',
       kind: update.kind ?? '',
       status: update.status ?? 'pending',
-      content: update.content ?? [],
+      content: Array.isArray(update.content) ? update.content : [],
+      ...(Array.isArray(update.locations) ? { locations: update.locations } : {}),
+      ...(update.rawInput === undefined ? {} : { rawInput: update.rawInput }),
+      ...(update.rawOutput === undefined ? {} : { rawOutput: update.rawOutput }),
       presentation,
     })
     record.openTools?.add(callId)
@@ -1561,13 +2058,21 @@ export class AcpManager {
     const pending = record.pendingTurn
     if (pending === undefined) return
     const callId = String(update.toolCallId ?? '')
+    if (callId === '') return
     const tool = record.toolCalls.get(callId)
-    if (tool !== undefined) {
-      if (update.title !== undefined) tool.title = update.title
-      if (update.kind !== undefined) tool.kind = update.kind
-      if (update.status !== undefined) tool.status = update.status
-      if (update.content !== undefined) tool.content = update.content
+    if (tool === undefined) {
+      // Materialize an unseen tool call before settling so the session log
+      // always contains the `tool-call` advertisement and `tool/call` event.
+      this.#onToolCall(record, { ...update, toolCallId: callId })
+      return
     }
+    if (update.title !== undefined) tool.title = update.title
+    if (update.kind !== undefined) tool.kind = update.kind
+    if (update.status !== undefined) tool.status = update.status
+    if (update.content !== undefined) tool.content = update.content
+    if (update.locations !== undefined) tool.locations = update.locations
+    if (update.rawInput !== undefined) tool.rawInput = update.rawInput
+    if (update.rawOutput !== undefined) tool.rawOutput = update.rawOutput
     if (update.status !== 'completed' && update.status !== 'failed') return
     this.#note(record, `tool_call_update ${callId}: ${update.status}`)
     this.#settleTool(record, update, tool)
@@ -1584,7 +2089,7 @@ export class AcpManager {
     const callId = String(update.toolCallId ?? '')
     record.openTools?.delete(callId)
     record.backgroundTasks?.delete(callId)
-    const settled = { ...(tool ?? {}), ...update, toolCallId: callId }
+    const settled = { ...mergeToolCall(tool, update), toolCallId: callId }
     // A closer invented at turn end keeps its explanatory text instead of a
     // native card's empty result.
     const presented = update.synthetic === true ? null : presentToolResult(settled, { cwd: record.cwd, status: update.status })
@@ -1605,14 +2110,39 @@ export class AcpManager {
     this.#note(record, `tool_result ${callId}: ${update.status}`)
   }
 
+  #isUserPinnedTitle(session) {
+    const titleService = this.#ctx.get?.('sessionTitle')
+    if (titleService !== undefined && typeof titleService.get === 'function') {
+      return titleService.get(session)?.source?.kind === 'user'
+    }
+    const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : undefined
+    if (Array.isArray(events)) {
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        if (events[i]?.type === 'session/title') {
+          return events[i]?.data?.source?.kind === 'user'
+        }
+      }
+    }
+    return false
+  }
+
   #setTitle(record, title) {
     const session = this.#ctx.sessions.get(record.dshSessionId)
     if (session === undefined) return
+    if (this.#isUserPinnedTitle(session)) {
+      this.#note(record, 'ignored a title update over a user-pinned title')
+      return
+    }
     // A cold reconnect can announce the provider's stored title after the
     // user message is logged but before this turn's prompt reaches the agent;
     // the prompt's own title should win.
     if (record.running === true && record.promptSent !== true) {
       this.#note(record, 'ignored a title update before the prompt was sent')
+      return
+    }
+    const cleanTitle = normalizeTitleText(title, 200)
+    if (cleanTitle === '') {
+      this.#note(record, 'ignored an empty or control-only title update')
       return
     }
     // The session format requires a provider title to reference at least one
@@ -1626,7 +2156,7 @@ export class AcpManager {
     }
     try {
       session.append('session/title', {
-        title: String(title).slice(0, 200),
+        title: cleanTitle,
         messageSeqs,
         source: {
           kind: 'provider',
@@ -1646,10 +2176,53 @@ export class AcpManager {
     record.currentModelId = option?.currentValue ?? null
   }
 
+  /** Keep #guards and archive hooks aligned with DSH host events. */
+  #installLifecycleHooks() {
+    for (const dispose of this.#lifecycleDisposers.splice(0)) {
+      try { dispose?.() } catch { /* already disposed */ }
+    }
+    if (typeof this.#ctx.on !== 'function') return
+    const register = (event, listener) => {
+      const dispose = this.#ctx.on(event, listener)
+      if (typeof dispose === 'function') this.#lifecycleDisposers.push(dispose)
+    }
+    register('agent/created', async ({ agent }) => {
+      if (this.#disposed) return
+      await this.syncMappings()
+      const id = agent?.session?.id ?? agent?.id
+      if (typeof id === 'string' && this.#mappings.has(id)) {
+        this.#installAgentGuard(id, agent)
+      }
+    })
+    register('agent/disposed', ({ agent }) => {
+      const id = agent?.session?.id ?? agent?.id
+      if (typeof id !== 'string') return
+      const dispose = this.#guards.get(id)
+      if (dispose === undefined) return
+      this.#guards.delete(id)
+      try { dispose() } catch { /* already disposed */ }
+    })
+    register('workspace/session-activity', async ({ sessionId }, next) => {
+      if (!this.#disposed) await this.syncMappings()
+      const running = this.#records.get(sessionId)?.running === true
+      const rest = await next()
+      const list = Array.isArray(rest) ? rest : []
+      if (!running) return list
+      return [{ kind: 'turn' }, ...list]
+    })
+    register('workspace/session-stop', async ({ sessionId }) => {
+      if (this.#disposed) return
+      await this.syncMappings()
+      if (this.#records.get(sessionId)?.running === true) {
+        await this.cancel(sessionId).catch(() => {})
+      }
+    })
+  }
+
   /** Install a guard that keeps the dormant harness agent from running. */
-  #installAgentGuard(sessionId) {
+  #installAgentGuard(sessionId, providedAgent) {
     if (this.#guards.has(sessionId)) return
-    const agent = this.#ctx.agents.get(sessionId)
+    const agent = providedAgent ?? this.#ctx.agents.get(sessionId)
     if (agent === undefined || typeof agent.ctx?.on !== 'function') return
     try {
       const dispose = agent.ctx.on('agent/pre-step', () => ({ kind: 'reject' }))
@@ -1739,8 +2312,7 @@ export class AcpManager {
     this.#note(record, 'cancel did not settle; closing the turn locally')
     record.lastError = 'The ACP agent did not finish the cancelled turn; the turn was closed locally.'
     this.#abortNativeApprovals(record)
-    for (const permission of [...record.permissions.values()]) permission.resolve(permissionResponse(null))
-    record.permissions.clear()
+    this.#cancelInlinePermissions(record)
     const closed = this.#closeTurnBestEffort(record, { kind: 'aborted', reason: { kind: 'user' } })
     if (!closed) {
       record.status = 'error'
@@ -1785,6 +2357,23 @@ export class AcpManager {
     }
   }
 
+  /** Notify root deliverables observers (e.g. workspace-changes) before `turn/end` commits. */
+  async #beforeTurnEnd(record, session, turn) {
+    if (session === undefined || typeof this.#ctx.serial !== 'function') return
+    const controller = new AbortController()
+    try {
+      const carrier = await turnStoppingCarrier(session)
+      await this.#ctx.serial(carrier, 'agent/turn-stopping', {
+        agent: { session },
+        turn,
+        signal: controller.signal,
+      })
+    } catch (error) {
+      this.#logger.warn(`acp-client: turn-stopping observer failed: ${error?.message ?? error}`)
+      this.#note(record, `turn-stopping hook failed: ${error?.message ?? error}`)
+    }
+  }
+
   async #finishTurn(record, stopReason, pending) {
     if (record.closingTurn === true) return
     if (record.pendingTurn !== pending) return
@@ -1805,6 +2394,7 @@ export class AcpManager {
         ? { kind: 'aborted', reason: { kind: 'user' } }
         : { kind: 'completed' }
       await this.#settleApprovals(record)
+      await this.#beforeTurnEnd(record, session, pending.turn)
       session.append('turn/end', { turn: pending.turn, reason })
       record.lastTurn = { reason: cancelled ? 'aborted' : 'completed', at: Date.now() }
       this.#clearTurn(record)
@@ -1825,10 +2415,17 @@ export class AcpManager {
       this.#note(record, `prompt failed: ${message}`)
       let closed = false
       if (session !== undefined && pending !== undefined) {
+        try { this.#flushAssistant(record) } catch (flushError) {
+          this.#logger.warn(`acp-client: could not flush failed assistant message: ${flushError?.message ?? flushError}`)
+        }
+        try { this.#closeStep(record, { final: true }) } catch (stepError) {
+          this.#logger.warn(`acp-client: could not close failed step: ${stepError?.message ?? stepError}`)
+        }
+        await this.#settleApprovals(record).catch((approvalError) => {
+          this.#logger.warn(`acp-client: failed to settle approvals on error: ${approvalError?.message ?? approvalError}`)
+        })
+        await this.#beforeTurnEnd(record, session, pending.turn)
         try {
-          this.#flushAssistant(record)
-          this.#closeStep(record, { final: true })
-          await this.#settleApprovals(record)
           session.append('turn/end', {
             turn: pending.turn,
             reason: { kind: 'error', error: { message, code: 'ACP_AGENT_ERROR' } },
@@ -1842,8 +2439,8 @@ export class AcpManager {
         await this.#settleApprovals(record).catch(() => {})
         closed = true
       }
-      if (closed) this.#clearTurn(record)
-      else record.running = true
+      void closed
+      this.#clearTurn(record)
       record.lastTurn = { reason: 'error', at: Date.now() }
       record.status = 'error'
     } finally {
@@ -1870,17 +2467,33 @@ export class AcpManager {
     // that expose no controller (headless, tests).
     const controller = this.#ctx.get?.('sessionController')
     if (controller !== undefined && typeof controller.resolveAgent === 'function') {
-      try {
-        const resolved = await controller.resolveAgent(sessionId)
-        if (resolved?.agent !== undefined && resolved.agent.session !== undefined) {
-          this.#installAgentGuard(sessionId)
-          return this.#ctx.sessions.get(sessionId) ?? resolved.agent.session
-        }
-      } catch (error) {
-        this.#logger?.warn?.(`acp-client: could not resume the session agent: ${error?.message ?? error}`)
+      const resolved = await controller.resolveAgent(sessionId)
+      if (resolved?.agent !== undefined && resolved.agent.session !== undefined) {
+        this.#installAgentGuard(sessionId)
+        return this.#ctx.sessions.get(sessionId) ?? resolved.agent.session
+      }
+      if (resolved?.error !== undefined) {
+        const failure = new Error(resolved.error.message ?? `could not open session "${sessionId}"`)
+        if (resolved.error.code !== undefined) failure.code = resolved.error.code
+        throw failure
       }
     }
-    const persistence = this.#ctx.get('sessionPersistence')
+    const sessionData = this.#ctx.get?.('sessionData')
+    if (sessionData !== undefined && typeof sessionData.open === 'function') {
+      const data = await sessionData.open(sessionId, { mode: 'write' })
+      try {
+        const session = this.#ctx.sessions.prepare(data, { mode: 'restore' })
+        if (typeof data.flush === 'function') await data.flush()
+        const detach = this.#ctx.sessions.enter(session)
+        this.#ctx.sessions.announce(session)
+        this.#hostSessions.set(sessionId, { session, data, detach })
+        return session
+      } catch (error) {
+        await data.close?.().catch(() => {})
+        throw error
+      }
+    }
+    const persistence = this.#ctx.get?.('sessionPersistence')
     if (persistence === undefined) throw new Error('session persistence is not available')
     const handle = await persistence.open(sessionId, 'write')
     try {
@@ -2014,8 +2627,12 @@ export class AcpManager {
         const created = await runtime.connection.newSession({ cwd: record.cwd, mcpServers: [] })
         record.acpSessionId = String(created.sessionId)
         mapping.acpSessionId = record.acpSessionId
+        mapping.updatedAt = Date.now()
+        this.#dirtyMappings.add(record.dshSessionId)
         record.configOptions = normalizeConfigOptions(created.configOptions)
-        record.modes = normalizeModes(created.modes) ?? modesFromConfigOptions(record.configOptions)
+        const explicitModes = normalizeModes(created.modes)
+        record.modesExplicit = explicitModes !== null
+        record.modes = explicitModes ?? modesFromConfigOptions(record.configOptions)
         record.toolCalls.clear()
         record.plan = null
         record.contextReset = true
@@ -2055,8 +2672,15 @@ export class AcpManager {
     const returnedModes = normalizeModes(response?.modes)
     if (returnedModes !== null) {
       record.modes = returnedModes
-    } else if (record.modes === null || record.modes === undefined) {
-      record.modes = modesFromConfigOptions(record.configOptions)
+      record.modesExplicit = true
+    } else {
+      const derived = modesFromConfigOptions(record.configOptions)
+      if (derived !== null) {
+        record.modes = derived
+        record.modesExplicit = false
+      } else if (record.modes === null || record.modes === undefined) {
+        record.modes = null
+      }
     }
     if (record.modes !== null && record.modes !== undefined) {
       record.reconnectModeId = record.modes.currentModeId
@@ -2123,30 +2747,12 @@ export class AcpManager {
       let modeRestored = !hasDesired || desiredModeId === actualModeId
       if (!modeRestored) {
         try {
-          await runtime.connection.setMode({ sessionId: record.acpSessionId, modeId: desiredModeId })
+          const how = await this.#applyMode(record, runtime, desiredModeId)
           modeRestored = true
-          this.#note(record, `restored mode = ${desiredModeId}`)
+          if (how === 'fallback') this.#note(record, 'set_mode failed; used the mode config option instead')
+          else this.#note(record, `restored mode = ${desiredModeId}`)
         } catch (error) {
-          const modeOption = this.#modeOption(record)
-          if (modeOption !== undefined) {
-            try {
-              const response = await runtime.connection.setConfigOption({
-                sessionId: record.acpSessionId,
-                configId: modeOption.id,
-                value: desiredModeId,
-                ...(modeOption.type === 'boolean' ? { type: 'boolean' } : {}),
-              })
-              if (Array.isArray(response?.configOptions)) {
-                record.configOptions = normalizeConfigOptions(response.configOptions)
-              }
-              modeRestored = true
-              this.#note(record, 'set_mode failed; used the mode config option instead')
-            } catch (fallbackError) {
-              this.#note(record, `could not restore mode ${desiredModeId}: ${fallbackError?.message ?? fallbackError}`)
-            }
-          } else {
-            this.#note(record, `could not restore mode ${desiredModeId}: ${error?.message ?? error}`)
-          }
+          this.#note(record, `could not restore mode ${desiredModeId}: ${error?.message ?? error}`)
         }
       }
       record.currentModeId = modeRestored && hasDesired ? desiredModeId : actualModeId
@@ -2161,6 +2767,34 @@ export class AcpManager {
     }
     delete record.reconnectModeId
     this.#writeModelSelection(record)
+  }
+
+  /** Apply mode via `session/set_config_option` when modes came from configOptions, else `session/set_mode` with fallback. */
+  async #applyMode(record, runtime, modeId) {
+    const modeOption = this.#modeOption(record)
+    const viaConfigOption = async () => {
+      const response = await runtime.connection.setConfigOption({
+        sessionId: record.acpSessionId,
+        configId: modeOption.id,
+        value: modeId,
+        ...(modeOption.type === 'boolean' ? { type: 'boolean' } : {}),
+      })
+      if (Array.isArray(response?.configOptions)) {
+        record.configOptions = normalizeConfigOptions(response.configOptions)
+      }
+    }
+    if (record.modesExplicit === false && modeOption !== undefined) {
+      await viaConfigOption()
+      return 'config'
+    }
+    try {
+      await runtime.connection.setMode({ sessionId: record.acpSessionId, modeId })
+      return 'mode'
+    } catch (error) {
+      if (modeOption === undefined) throw error
+      await viaConfigOption()
+      return 'fallback'
+    }
   }
 }
 

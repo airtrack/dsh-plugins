@@ -192,6 +192,102 @@ console.log('classification')
   check('read', classifyToolCall({ title: 'Read', kind: 'read', rawInput: { path: 'a' } }) === 'read')
   check('diff block alone', classifyToolCall({ title: 'Patch', kind: 'other', content: [{ type: 'diff', path: 'a', oldText: 'x', newText: 'y' }] }) === 'edit')
   check('write content', classifyToolCall({ title: 'Write', kind: 'other', rawInput: { file_path: 'a', content: 'x' } }) === 'write')
+  check('edit with "add" in title stays edit', classifyToolCall({
+    title: 'Add helper export to app.ts',
+    kind: 'edit',
+    rawInput: { file_path: 'app.ts', old_string: 'a', new_string: 'a\nb' },
+  }) === 'edit')
+}
+
+// ------------------------------------------------------------------ Batch 1 card alignment
+console.log('Batch 1 native card alignment (bash workdir, read offset, search & web meta)')
+{
+  const bashSub = presentToolCall({
+    title: 'Run tests in sub',
+    kind: 'execute',
+    rawInput: { command: 'pnpm test', workdir: 'packages/sub' },
+  })
+  const bashSubRes = presentToolResult({
+    title: 'Run tests in sub',
+    kind: 'execute',
+    rawInput: { command: 'pnpm test', workdir: 'packages/sub' },
+    presentation: bashSub,
+    content: [{ type: 'content', content: { type: 'text', text: 'ok' } }],
+    rawOutput: { exitCode: 0 },
+  }, { cwd, status: 'completed' })
+  check('bash relative workdir resolves under cwd',
+    bashSubRes?.meta?.cwd === '/work/project/packages/sub',
+    bashSubRes?.meta?.cwd)
+
+  const readOffsetCall = {
+    title: 'Read slice',
+    kind: 'read',
+    rawInput: { file_path: 'src/app.ts', offset: 120, limit: 2 },
+    content: [{ type: 'content', content: { type: 'text', text: 'line 120\nline 121' } }],
+  }
+  const readOffsetPres = presentToolCall(readOffsetCall)
+  const readOffsetRes = presentToolResult({ ...readOffsetCall, presentation: readOffsetPres }, { cwd })
+  check('read preserves offset', readOffsetRes?.meta?.offset === 120, readOffsetRes?.meta?.offset)
+  check('read numbers lines from offset',
+    readOffsetRes?.meta?.lines?.[0]?.number === 120 && readOffsetRes?.meta?.lines?.[1]?.number === 121,
+    JSON.stringify(readOffsetRes?.meta?.lines))
+  check('read totalLines covers offset range', readOffsetRes?.meta?.totalLines === 121, readOffsetRes?.meta?.totalLines)
+
+  const grepComma = presentToolCall({
+    title: 'Grep',
+    kind: 'search',
+    rawInput: { pattern: 'foo', include: '*.ts,*.js' },
+  })
+  check('grep drops invalid unbraced comma include', JSON.parse(grepComma.arguments).include === undefined)
+  const grepTextCall = {
+    title: 'Grep',
+    kind: 'search',
+    rawInput: { pattern: 'foo', path: 'src' },
+    content: [{ type: 'content', content: { type: 'text', text: 'src/a.ts:42:const foo = 1\nsrc/a.ts:50:return foo' } }],
+  }
+  const grepRes = presentToolResult({ ...grepTextCall, presentation: presentToolCall(grepTextCall) }, { cwd, status: 'completed' })
+  check('grep shape matches', grepRes?.meta?.shape === 'matches' && grepRes?.meta?.total === 2 && grepRes?.meta?.truncated === false,
+    JSON.stringify(grepRes?.meta))
+  check('grep groups file matches',
+    grepRes?.meta?.files?.[0]?.path === 'src/a.ts' && grepRes.meta.files[0].matches[0].lineNumber === 42)
+
+  const globCall = {
+    title: 'Glob files',
+    kind: 'search',
+    rawInput: { pattern: '**/*.ts' },
+    content: [{ type: 'content', content: { type: 'text', text: 'src/a.ts\nsrc/b.ts' } }],
+  }
+  const globRes = presentToolResult({ ...globCall, presentation: presentToolCall(globCall) }, { cwd, status: 'completed' })
+  check('glob shape paths',
+    globRes?.meta?.shape === 'paths' && globRes?.meta?.total === 2 && globRes?.meta?.paths?.[1] === 'src/b.ts',
+    JSON.stringify(globRes?.meta))
+
+  const wsCall = {
+    title: 'Web search',
+    kind: 'search',
+    rawInput: { query: 'acp protocol' },
+    rawOutput: {
+      answer: 'Summary here',
+      sources: [{ url: 'https://agentclientprotocol.com', title: 'ACP Docs', snippet: 'Spec' }],
+      truncated: false,
+    },
+  }
+  const wsRes = presentToolResult({ ...wsCall, presentation: presentToolCall(wsCall) }, { cwd, status: 'completed' })
+  check('web_search structured sources meta',
+    Array.isArray(wsRes?.meta?.sources) && wsRes.meta.sources[0].url === 'https://agentclientprotocol.com' && wsRes.meta.truncated === false,
+    JSON.stringify(wsRes?.meta))
+
+  const wfCall = {
+    title: 'Fetch docs',
+    kind: 'fetch',
+    rawInput: { url: 'https://example.com/spec' },
+    rawOutput: { statusCode: 200, truncated: false },
+    content: [{ type: 'content', content: { type: 'text', text: 'Spec body' } }],
+  }
+  const wfRes = presentToolResult({ ...wfCall, presentation: presentToolCall(wfCall) }, { cwd, status: 'completed' })
+  check('web_fetch statusCode and url meta',
+    wfRes?.meta?.url === 'https://example.com/spec' && wfRes?.meta?.statusCode === 200 && wfRes?.meta?.truncated === false,
+    JSON.stringify(wfRes?.meta))
 }
 
 console.log(failures === 0 ? 'TOOL PRESENTATION OK' : `TOOL PRESENTATION FAILURES: ${failures}`)

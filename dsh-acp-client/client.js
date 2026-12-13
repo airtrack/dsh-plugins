@@ -2,6 +2,12 @@ window.__ModuleLoader__.load({
   id: '@local/dsh-acp-client',
   factory(require) {
     const React = require('react')
+    let Primitives = {}
+    try {
+      Primitives = require('@deepseek-ai/dsh-client-ui-primitives') ?? {}
+    } catch {
+      // Headless unit test harnesses may omit `@deepseek-ai/dsh-client-ui-primitives`.
+    }
     const h = React.createElement
     const NS = 'acpClient'
     const CHAIN_SLOT = 'conversation.composer'
@@ -66,6 +72,15 @@ window.__ModuleLoader__.load({
       'tool.failed': 'failed',
       'tool.show': 'Show details',
       'tool.hide': 'Hide details',
+      'tool.copy': 'Copy',
+      'tool.copied': 'Copied',
+      'tool.inspect': 'Inspect',
+      'tool.truncated': '… ({total} chars total)',
+      'tool.collapse': 'Collapse',
+      'tool.expand': 'Expand ({count} more lines)',
+      'tool.code': 'Code',
+      'tool.wrap': 'Wrap',
+      'tool.unwrap': 'Unwrap',
       'settings.nav': 'ACP agents',
       'settings.title': 'ACP agents',
       'settings.intro': 'External coding agents that speak the Agent Client Protocol. Pick one in a new session’s composer; its process starts lazily and its models and tools come from the agent itself.',
@@ -154,6 +169,15 @@ window.__ModuleLoader__.load({
       'tool.failed': '失败',
       'tool.show': '展开详情',
       'tool.hide': '收起详情',
+      'tool.copy': '复制',
+      'tool.copied': '已复制',
+      'tool.inspect': '查看轨迹',
+      'tool.truncated': '…（共 {total} 字符）',
+      'tool.collapse': '收起',
+      'tool.expand': '展开其余 {count} 行',
+      'tool.code': '代码',
+      'tool.wrap': '自动换行',
+      'tool.unwrap': '取消换行',
       'settings.nav': 'ACP 外部 Agent',
       'settings.title': 'ACP 外部 Agent',
       'settings.intro': '支持 Agent Client Protocol 的外部编码 Agent。在新会话的输入框里选择后，它会在需要时启动，模型和工具都来自该 Agent 自身。',
@@ -197,14 +221,16 @@ window.__ModuleLoader__.load({
       globalListeners: new Set(),
       sessionListeners: new Map(),
       chainRefresh: undefined,
-      attachedSignature: undefined,
-      sidebarStyle: undefined,
-      sidebarRules: '',
+      sessionsLoaded: false,
+      lastSessionsError: undefined,
+      sessionsInFlight: undefined,
       // Latest host running bit per Session, used to detect a real
       // running -> idle transition instead of a page-load baseline.
       observedRunning: new Map(),
       // The ACP composer is mounted only while the Session is selected.
       activeSessionId: undefined,
+      // Any Session currently showing in the native composer (e.g. BackendPicker).
+      viewedSessionId: undefined,
 
       subscribe(listener) {
         this.globalListeners.add(listener)
@@ -249,11 +275,16 @@ window.__ModuleLoader__.load({
         const entry = this.sessions.get(sessionId)
         if (entry?.completed !== true) return
         entry.completed = false
-        this.renderSidebarStatus()
         this.bump()
       },
       clearActiveSession(sessionId) {
         if (this.activeSessionId === sessionId) this.activeSessionId = undefined
+      },
+      setViewedSession(sessionId) {
+        this.viewedSessionId = sessionId
+      },
+      clearViewedSession(sessionId) {
+        if (this.viewedSessionId === sessionId) this.viewedSessionId = undefined
       },
       /**
        * Observe a host running bit. A completion is unread only when this
@@ -283,7 +314,6 @@ window.__ModuleLoader__.load({
           changed = true
         }
         if (!changed) return
-        this.renderSidebarStatus()
         this.bump()
       },
       draftOf(sessionId) {
@@ -297,62 +327,65 @@ window.__ModuleLoader__.load({
         return this.states.get(sessionId)
       },
       async refreshSessions() {
-        const payload = await api('/sessions')
-        this.backends = Array.isArray(payload.backends) ? payload.backends : []
-        const previous = this.sessions
-        const next = new Map()
-        for (const [id, entry] of Object.entries(payload.sessions ?? {})) {
-          const live = this.states.get(id)
-          next.set(id, {
-            ...entry,
-            running: entry.running === true || live?.running === true,
-            completed: previous.get(id)?.completed === true,
-          })
-        }
-        this.sessions = next
-        for (const [id, entry] of next) {
-          this.setSessionRunning(id, entry.running === true, entry.lastTurn)
-        }
-        for (const id of [...this.observedRunning.keys()]) {
-          if (!next.has(id)) this.observedRunning.delete(id)
-        }
-        this.renderSidebarStatus()
-        const signature = [...next.keys()].sort().join('|')
-        const changed = signature !== this.attachedSignature
-        this.attachedSignature = signature
-        this.bump()
-        if (changed) this.chainRefresh?.()
-        return payload
-      },
-      /**
-       * Replace the native Session-row leading status cell while the plugin has
-       * its own state to show: a pulsing blue dot for a running ACP turn, or a
-       * green dot for a completed turn the user has not viewed. The native cell
-       * is a spinner when the harness Agent runs, a done dot after it, or the
-       * idle leading seat; none of those describe an ACP turn. A pending warning
-       * keeps the native cell because an approval/question outranks both.
-       */
-      renderSidebarStatus() {
-        if (this.sidebarStyle === undefined) return
-        const rules = []
-        for (const [id, entry] of this.sessions) {
-          const mode = entry.running === true ? 'running' : entry.completed === true ? 'completed' : undefined
-          if (mode === undefined) continue
-          const key = String(id).replaceAll('\\', '\\\\').replaceAll('"', '\\"')
-          const row = `[data-row-key="session:${key}"]`
-          const warning = `> span:first-child > span[data-state="warning"]`
-          const color = mode === 'running'
-            ? 'var(--dsw-alias-state-business-primary, #4d8dff)'
-            : 'var(--dsw-alias-state-success-primary, #35c27a)'
-          const animation = mode === 'running' ? 'animation: acp-pulse 1s ease-in-out infinite alternate;' : ''
-          // A pending interaction outranks both; keep its native warning dot.
-          rules.push(`${row}:not(:has(${warning})) > span:first-child > * { display: none !important; }`)
-          rules.push(`${row}:not(:has(${warning})) > span:first-child::before { content: ""; display: block; flex: none; width: 8px; height: 8px; border-radius: 999px; corner-shape: round; clip-path: circle(50%); background: ${color}; ${animation} }`)
-        }
-        const next = rules.join('\n')
-        if (next === this.sidebarRules) return
-        this.sidebarRules = next
-        this.sidebarStyle.textContent = next
+        if (this.sessionsInFlight !== undefined) return this.sessionsInFlight
+        const run = (async () => {
+          try {
+            const payload = await api('/sessions')
+            this.backends = Array.isArray(payload.backends) ? payload.backends : []
+            this.sessionsLoaded = true
+            this.lastSessionsError = undefined
+            const previous = this.sessions
+            const next = new Map()
+            for (const [id, entry] of Object.entries(payload.sessions ?? {})) {
+              const live = this.states.get(id)
+              const isActive = id === this.activeSessionId
+              // Only the mounted session drives live /state polling; once
+              // deselected, its cached `states` entry stops updating, so the
+              // server roster's `running` bit is authoritative off-screen.
+              const running = entry.running === true || (isActive && live?.running === true)
+              if (!isActive && live !== undefined && live.running === true && running !== true) {
+                this.states.set(id, {
+                  ...live,
+                  running: false,
+                  status: entry.status ?? (entry.lastTurn?.reason === 'error' ? 'error' : 'idle'),
+                  ...(entry.lastTurn === undefined ? {} : { lastTurn: entry.lastTurn }),
+                })
+                this.bumpSession(id)
+              }
+              next.set(id, {
+                ...entry,
+                running,
+                completed: previous.get(id)?.completed === true,
+              })
+            }
+            this.sessions = next
+            for (const [id, entry] of next) {
+              this.setSessionRunning(id, entry.running === true, entry.lastTurn)
+            }
+            for (const id of [...this.observedRunning.keys()]) {
+              if (!next.has(id)) this.observedRunning.delete(id)
+            }
+            const sigOf = (entry) => entry === undefined ? '' : `${entry.backendId ?? ''}:${entry.backendName ?? ''}`
+            const focusId = this.activeSessionId ?? this.viewedSessionId
+            // Only re-elect `conversation.composer` when the currently visible session
+            // changes ACP attachment/backend, so background turns never unmount the active composer.
+            const changed = focusId !== undefined
+              ? sigOf(previous.get(focusId)) !== sigOf(next.get(focusId))
+              : (previous.size === 0 && next.size > 0)
+            this.bump()
+            if (changed) this.chainRefresh?.()
+            return payload
+          } catch (error) {
+            this.lastSessionsError = error?.message ?? String(error)
+            throw error
+          }
+        })()
+        let tracked
+        tracked = run.finally(() => {
+          if (this.sessionsInFlight === tracked) this.sessionsInFlight = undefined
+        })
+        this.sessionsInFlight = tracked
+        return tracked
       },
       async refreshState(sessionId) {
         if (sessionId === undefined || sessionId === '') return undefined
@@ -366,12 +399,26 @@ window.__ModuleLoader__.load({
             this.states.set(sessionId, state)
             this.bumpSession(sessionId)
           }
+          if ((state?.attached === true && !this.sessions.has(sessionId))
+            || (state?.attached === false && this.sessions.has(sessionId))) {
+            void this.refreshSessions().catch(() => {})
+          }
           this.setSessionRunning(sessionId, state?.running === true, state?.lastTurn)
           return state
         } catch (error) {
           const previous = this.states.get(sessionId)
+          const roster = this.sessions.get(sessionId)
+          const fallback = previous ?? {
+            attached: true,
+            sessionId,
+            ...(roster === undefined ? {} : {
+              backendId: roster.backendId,
+              backendName: roster.backendName,
+              modelLabel: roster.model ?? null,
+            }),
+          }
           if (previous === undefined || previous.__error !== error.message) {
-            this.states.set(sessionId, { ...(previous ?? { attached: true, sessionId }), __error: error.message })
+            this.states.set(sessionId, { ...fallback, __error: error.message })
             this.bumpSession(sessionId)
           }
           return this.states.get(sessionId)
@@ -437,9 +484,26 @@ window.__ModuleLoader__.load({
       },
     }
 
+    /** Resolve the host plugin route base, honoring subpath deployments (`<base>` or `__DSH_BASE_PATH__`). */
+    function apiUrl(path) {
+      const configured = typeof window !== 'undefined' ? window.__DSH_BASE_PATH__ : undefined
+      if (typeof configured === 'string' && configured !== '' && configured !== '/') {
+        const trimmed = configured.replace(/\/+$/u, '')
+        return `${trimmed}/plugin-acp${path}`
+      }
+      const baseHref = typeof document !== 'undefined'
+        ? document.querySelector?.('base')?.getAttribute?.('href')
+        : undefined
+      if (typeof baseHref === 'string' && baseHref !== '' && baseHref !== '/') {
+        const normalized = baseHref.endsWith('/') ? baseHref : `${baseHref}/`
+        return `${normalized.replace(/\/+$/u, '')}/plugin-acp${path}`
+      }
+      return `/plugin-acp${path}`
+    }
+
     /** Same-origin JSON call against the host half. */
     async function api(path, { method = 'GET', body } = {}) {
-      const response = await fetch(`/plugin-acp${path}`, {
+      const response = await fetch(apiUrl(path), {
         method,
         credentials: 'same-origin',
         ...(body === undefined ? {} : {
@@ -523,7 +587,7 @@ window.__ModuleLoader__.load({
 }
 .acp-textarea::placeholder { color: var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary, inherit)); }
 .acp-textarea:disabled { color: var(--dsw-alias-label-tertiary, inherit); cursor: not-allowed; }
-/* Tool row: 28px chips before the 34px send circle. */
+/* Tool row: 28px/32px controls matching resident InputBar geometry. */
 .acp-bar {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
   gap: 12px; padding: 2px 8px 6px; min-width: 0;
@@ -534,7 +598,7 @@ window.__ModuleLoader__.load({
 .acp-bar > .acp-trailing { margin-left: auto; }
 .acp-trailing { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; flex: none; min-width: 0; max-width: 100%; }
 .acp-add {
-  display: grid; place-items: center; flex: none; width: 28px; height: 28px;
+  display: grid; place-items: center; flex: none; width: 32px; height: 32px;
   padding: 0; border: none; border-radius: 999px;
   /* Full-round shapes opt out of the theme's superellipse corners
      (ui-theme corner-shape.css); without this a pill radius reads as a
@@ -595,11 +659,10 @@ window.__ModuleLoader__.load({
   .acp-chip-plan { display: none; }
 }
 .acp-send {
-  display: grid; place-items: center; flex: none; width: 34px; height: 34px; border: 0;
+  display: grid; place-items: center; flex: none; width: 32px; height: 32px; border: 0;
   border-radius: 999px; background: var(--dsw-alias-button-info-fill, var(--dsw-alias-brand-primary, #4d8dff));
   corner-shape: round;
   color: var(--dsw-alias-label-on-color, #fff); cursor: pointer; transition: background-color 100ms ease;
-  transform: translateY(-2px);
 }
 @media (hover: hover) { .acp-send:hover:not(:disabled) { background: var(--dsw-alias-button-info-hover, var(--dsw-alias-brand-primary, #4d8dff)); } }
 .acp-send:disabled { opacity: .4; cursor: default; }
@@ -634,7 +697,8 @@ window.__ModuleLoader__.load({
 .acp-dot[data-state="completed"] { background: var(--dsw-alias-state-success-primary, #35c27a); }
 .acp-dot[data-state="error"] { background: var(--dsw-alias-state-error-primary, #e5544b); }
 .acp-dot[data-state="connecting"] { background: var(--dsw-alias-state-warn-primary, #d9a03a); }
-.acp-sidebar-dot { display: block; width: 8px; height: 8px; border-radius: 50%; corner-shape: round; clip-path: circle(50%); }
+.acp-sidebar-dot-wrap { display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.acp-sidebar-dot { display: block; flex: none; }
 @keyframes acp-pulse { from { opacity: .35; } to { opacity: 1; } }
 .acp-spacer { flex: 1 1 auto; }
 .acp-chevron { flex: none; color: var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary, inherit)); transition: transform 120ms ease; }
@@ -645,7 +709,7 @@ window.__ModuleLoader__.load({
   border-radius: var(--dsw-radius-md, 12px);
   background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d9a03a) 8%, transparent);
 }
-.acp-permission-title { font-size: 13px; line-height: 20px; font-weight: 500; color: var(--dsw-alias-label-primary, inherit); }
+.acp-permission-title { display: flex; align-items: center; gap: 6px; font-size: 13px; line-height: 20px; font-weight: 500; color: var(--dsw-alias-label-primary, inherit); }
 .acp-permission-text { font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary, inherit); word-break: break-word; }
 .acp-permission-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .acp-button {
@@ -668,7 +732,7 @@ window.__ModuleLoader__.load({
   .acp-actions > .acp-button:hover:not(:disabled),
   .acp-button[data-kind]:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.12)); }
 }
-.acp-button[data-kind="reject"] { color: var(--dsw-alias-state-error-primary, #e5544b); }
+.acp-button[data-kind="reject"], .acp-button-reject { color: var(--dsw-alias-state-error-primary, #e5544b); }
 /* Menu surface matches the resident Menu primitive card. */
 .acp-menu {
   position: absolute; z-index: 1100; box-sizing: border-box; display: flex; flex-direction: column;
@@ -719,6 +783,7 @@ window.__ModuleLoader__.load({
 .acp-plan-status[data-status="in_progress"] { color: var(--dsw-alias-state-business-primary, #4d8dff); }
 .acp-plan-text { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .acp-plan-priority { flex: none; margin-left: auto; font-size: 11px; line-height: 18px; color: var(--dsw-alias-label-tertiary, inherit); }
+.acp-command-wrap { display: flex; flex-direction: column; gap: 2px; min-width: 0; white-space: normal; }
 .acp-command-item { flex-direction: column; align-items: stretch; gap: 2px; }
 .acp-command-name {
   display: block; min-width: 0; max-width: 100%; font-weight: 500;
@@ -736,7 +801,9 @@ window.__ModuleLoader__.load({
 @media (hover: hover) { .acp-tool-head:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.12)); } }
 .acp-tool-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acp-tool-kind { font-size: 11px; color: var(--dsw-alias-label-tertiary, inherit); flex: none; }
-.acp-tool-body { display: flex; flex-direction: column; gap: 6px; margin: 2px 8px 4px 22px; border-top: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.2)); padding-top: 6px; }
+.acp-tool-summary { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.acp-tool-body { display: flex; flex-direction: column; gap: 6px; margin: 2px 8px 4px 22px; border-top: .5px solid var(--dsw-alias-border-l1, rgba(128,128,128,.2)); padding-top: 6px; }
+.acp-tool-body-native { display: flex; flex-direction: column; gap: 6px; padding-top: 4px; }
 .acp-tool-pre {
   margin: 0; padding: 8px; border-radius: var(--dsw-radius-xs, 4px); max-height: 240px; overflow: auto;
   background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.08)); font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -744,11 +811,12 @@ window.__ModuleLoader__.load({
 }
 .acp-tool-meta { font-size: 11px; color: var(--dsw-alias-label-tertiary, inherit); }
 .acp-settings { display: flex; flex-direction: column; gap: 14px; }
-.acp-settings-card { border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); border-radius: var(--dsw-radius-md, 12px); padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+.acp-settings-card { border: .5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); border-radius: var(--dsw-radius-md, 12px); padding: 12px; display: flex; flex-direction: column; gap: 10px; }
 .acp-field { display: flex; flex-direction: column; gap: 4px; }
 .acp-field label { font-size: 12px; color: var(--dsw-alias-label-secondary, inherit); }
+.acp-switch-row { display: inline-flex; align-items: center; gap: 8px; padding-bottom: 6px; font-size: 13px; color: var(--dsw-alias-label-secondary, inherit); }
 .acp-input, .acp-textarea-input {
-  width: 100%; box-sizing: border-box; border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.28));
+  width: 100%; box-sizing: border-box; border: .5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.28));
   background: var(--dsw-alias-bg-base, transparent); color: inherit; border-radius: var(--dsw-radius-xs, 4px);
   padding: 6px 8px; font: inherit; font-size: 13px;
 }
@@ -802,10 +870,23 @@ window.__ModuleLoader__.load({
       }, [sessionId])
     }
 
+    /** Map ACP status dot semantics to native DSH `StateDot` (`ongoing`/`done`/`warning`/`error`/`idle`). */
+    function StatusDot({ state, size, className }) {
+      if (typeof Primitives.StateDot === 'function') {
+        const mapped = state === 'busy' ? 'ongoing'
+          : state === 'completed' || state === 'running' ? 'done'
+            : state === 'connecting' ? 'warning'
+              : state === 'error' ? 'error'
+                : 'idle'
+        return h(Primitives.StateDot, { state: mapped, size, className })
+      }
+      return h('span', { className: ['acp-dot', className].filter(Boolean).join(' '), 'data-state': state })
+    }
+
     /**
-     * Official leading-seat decoration for a Session row whose native harness
-     * status is idle. The plugin's own turn state drives this dot; the CSS
-     * rules below cover the native running/done cells that never mount a seat.
+     * Leading-seat decoration for a Session row whose native harness status
+     * is idle. Delegates to native `StateDot` so running/unread appearance
+     * stays aligned with `SessionStatusDots`.
      */
     function AcpSidebarDot(props) {
       const { sessionId, t } = props
@@ -817,12 +898,12 @@ window.__ModuleLoader__.load({
         ? t(running ? 'sidebar.running' : 'sidebar.completed')
         : 'ACP'
       return h('span', {
-        className: 'acp-dot acp-sidebar-dot',
+        className: 'acp-sidebar-dot-wrap',
         'data-state': running ? 'busy' : 'completed',
         role: 'img',
         'aria-label': label,
         title: label,
-      })
+      }, h(StatusDot, { state: running ? 'busy' : 'completed', className: 'acp-sidebar-dot' }))
     }
 
     /** Close a popover on an outside pointer press. */
@@ -843,13 +924,14 @@ window.__ModuleLoader__.load({
       const { sessionId, t } = props
       const blank = props.useSession(snapshot => snapshot.blank)
       useAcpVersion()
-      React.useEffect(() => { void store.refreshSessions().catch(() => {}) }, [])
+      React.useEffect(() => {
+        store.setViewedSession(sessionId)
+        return () => store.clearViewedSession(sessionId)
+      }, [sessionId])
+      React.useEffect(() => { void store.refreshSessions().catch(() => {}) }, [sessionId])
       const [open, setOpen] = React.useState(false)
-      const [align, setAlign] = React.useState('right')
       const [busy, setBusy] = React.useState(undefined)
       const [error, setError] = React.useState(undefined)
-      const anchor = React.useRef(null)
-      useOutsideClose(anchor, open, () => { setOpen(false); setError(undefined) })
 
       // An attached session is owned by the ACP composer; a session that
       // already ran cannot switch backends, so neither shows the picker.
@@ -868,8 +950,26 @@ window.__ModuleLoader__.load({
         }
       }
 
-      return h('div', { className: 'acp-root acp-anchor', ref: anchor },
-        h('button', {
+      const items = backends.map(backend => ({
+        id: backend.id,
+        label: busy === backend.id ? `${backend.name} · ${t('picker.connecting')}` : backend.name,
+        icon: h(StatusDot, { state: busy === backend.id ? 'connecting' : 'idle' }),
+        disabled: busy !== undefined,
+      }))
+
+      return h(PopupMenu, {
+        open,
+        onClose: () => { setOpen(false); setError(undefined) },
+        align: 'right',
+        side: 'top',
+        className: 'acp-root',
+        title: t('picker.menuTitle'),
+        hint: t('picker.menuHint'),
+        items,
+        emptyMessage: backends.length === 0 ? t('picker.empty') : undefined,
+        error: error !== undefined ? `${t('picker.failed')}: ${error}` : undefined,
+        onSelect: id => { void pick(id) },
+        anchor: h('button', {
           type: 'button',
           className: 'acp-chip',
           title: t('picker.label'),
@@ -879,37 +979,14 @@ window.__ModuleLoader__.load({
           // Pressing the chip must not pull focus out of the draft.
           onMouseDown: event => event.preventDefault(),
           onClick: () => {
-            if (open !== true) setAlign(menuAlignOf(anchor))
             setOpen(value => !value)
             setError(undefined)
           },
         },
-        h('span', { className: 'acp-dot', 'data-state': busy !== undefined ? 'connecting' : 'idle' }),
+        h(StatusDot, { state: busy !== undefined ? 'connecting' : 'idle' }),
         h('span', { className: 'acp-chip-label' }, t('picker.label')),
-        h(Chevron, { open })),
-        open
-          ? h('div', { className: 'acp-menu', 'data-align': align, role: 'menu' },
-          h('div', { className: 'acp-menu-title' }, t('picker.menuTitle')),
-          h('div', { className: 'acp-menu-hint' }, t('picker.menuHint')),
-          backends.length === 0
-            ? h('div', { className: 'acp-menu-hint' }, t('picker.empty'))
-            : null,
-          ...backends.map(backend => h('button', {
-            key: backend.id,
-            type: 'button',
-            role: 'menuitem',
-            className: 'acp-menu-item',
-            disabled: busy !== undefined,
-            onMouseDown: event => event.preventDefault(),
-            onClick: () => { void pick(backend.id) },
-          },
-          h('span', { className: 'acp-dot', 'data-state': busy === backend.id ? 'connecting' : 'idle' }),
-          h('span', { className: 'acp-chip-label' }, backend.name),
-          busy === backend.id ? h('span', { className: 'acp-chip-caption' }, t('picker.connecting')) : null)),
-          error !== undefined
-            ? h('div', { className: 'acp-menu-error' }, `${t('picker.failed')}: ${error}`)
-            : null)
-          : null)
+        h(GlyphChevron, { open })),
+      })
     }
 
     // ------------------------------------------------------------------ device
@@ -926,6 +1003,122 @@ window.__ModuleLoader__.load({
     // ------------------------------------------------------------------ composer
 
     const CHEVRON_PATH = 'M3 4.5L6 7.5L9 4.5'
+
+    /** Render native `IconChevronDownOutlineRegular` when present, falling back to inline SVG. */
+    function GlyphChevron({ open }) {
+      if (typeof Primitives.IconChevronDownOutlineRegular === 'function') {
+        return h(Primitives.IconChevronDownOutlineRegular, {
+          size: 12,
+          className: 'acp-chevron',
+          'data-open': open === true ? 'true' : 'false',
+        })
+      }
+      return h(Chevron, { open })
+    }
+
+    /** Render native `IconPlusOutlineMedium` when present, falling back to inline SVG. */
+    function GlyphPlus() {
+      if (typeof Primitives.IconPlusOutlineMedium === 'function') {
+        return h(Primitives.IconPlusOutlineMedium, { size: 14 })
+      }
+      return h(PlusIcon)
+    }
+
+    function WithTooltip({ label, side = 'top', disabled, children }) {
+      if (typeof Primitives.Tooltip === 'function' && typeof label === 'string' && label !== '') {
+        return h(Primitives.Tooltip, { label, side, delayMs: 500, disabled, portal: true }, children)
+      }
+      return children
+    }
+
+    function NativeButton({ variant = 'outline', size = 'sm', kind, className, disabled, onClick, children }) {
+      if (typeof Primitives.Button === 'function') {
+        return h(Primitives.Button, {
+          variant,
+          size,
+          disabled,
+          className: [kind === 'reject' ? 'acp-button-reject' : undefined, className].filter(Boolean).join(' ') || undefined,
+          onClick,
+        }, children)
+      }
+      return h('button', {
+        type: 'button',
+        className: ['acp-button', className].filter(Boolean).join(' '),
+        'data-variant': variant,
+        ...(kind === undefined ? {} : { 'data-kind': kind }),
+        disabled,
+        onClick,
+      }, children)
+    }
+
+    /**
+     * Shared menu wrapper: uses portaled `@deepseek-ai/dsh-client-ui-primitives`
+     * `Menu` for viewport-escape positioning, Escape/Tab/arrow navigation, and
+     * theme surfaces, falling back to an anchored local menu in tests.
+     */
+    function PopupMenu({
+      open, onClose, anchor, side = 'top', align = 'left', className, listClassName,
+      title, hint, items = [], selectedId, selectedIds, onSelect, children, emptyMessage, error,
+    }) {
+      const containerRef = React.useRef(null)
+      useOutsideClose(containerRef, open && typeof Primitives.Menu !== 'function', onClose)
+
+      if (typeof Primitives.Menu === 'function') {
+        const menuEntries = []
+        if (title !== undefined) menuEntries.push({ type: 'label', id: '__acp-title', text: String(title) })
+        if (hint !== undefined) menuEntries.push({ type: 'label', id: '__acp-hint', text: String(hint) })
+        for (const entry of items) menuEntries.push(entry)
+        return h(Primitives.Menu, {
+          open,
+          onClose,
+          anchor,
+          side,
+          align: align === 'right' ? 'end' : 'start',
+          portal: true,
+          autoFocus: items.length > 0,
+          selection: 'check',
+          items: menuEntries,
+          selectedId,
+          selectedIds,
+          onSelect,
+          className,
+          listClassName,
+        },
+        emptyMessage !== undefined ? h('div', { className: 'acp-menu-hint' }, emptyMessage) : null,
+        children,
+        error !== undefined ? h('div', { className: 'acp-menu-error' }, error) : null)
+      }
+
+      return h('div', { className: ['acp-anchor', className].filter(Boolean).join(' '), ref: containerRef },
+        anchor,
+        open
+          ? h('div', { className: ['acp-menu', listClassName].filter(Boolean).join(' '), 'data-align': align, role: 'menu' },
+            title !== undefined ? h('div', { className: 'acp-menu-title' }, title) : null,
+            hint !== undefined ? h('div', { className: 'acp-menu-hint' }, hint) : null,
+            emptyMessage !== undefined ? h('div', { className: 'acp-menu-hint' }, emptyMessage) : null,
+            ...items.map((entry, idx) => {
+              if (entry.type === 'label') return h('div', { key: entry.id ?? `lbl-${idx}`, className: 'acp-menu-group' }, entry.text)
+              if (entry.type === 'separator') return null
+              const isSelected = entry.id === selectedId || (Array.isArray(selectedIds) && selectedIds.includes(entry.id))
+              return h('button', {
+                key: entry.id,
+                type: 'button',
+                role: selectedId !== undefined ? 'menuitemradio' : 'menuitem',
+                ...(selectedId !== undefined ? { 'aria-checked': isSelected } : {}),
+                className: 'acp-menu-item',
+                'data-danger': entry.danger ? 'true' : undefined,
+                disabled: entry.disabled,
+                onMouseDown: event => event.preventDefault(),
+                onClick: () => { onSelect?.(entry.id) },
+              },
+              entry.icon ?? null,
+              h('span', { className: 'acp-chip-label' }, entry.label),
+              isSelected ? h(CheckMark) : null)
+            }),
+            children,
+            error !== undefined ? h('div', { className: 'acp-menu-error' }, error) : null)
+          : null)
+    }
 
     /** 12px chevron shared by the composer chips (model-selector geometry). */
     function Chevron({ open }) {
@@ -1060,7 +1253,6 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = React.useState(false)
       const [align, setAlign] = React.useState('left')
       const anchor = React.useRef(null)
-      useOutsideClose(anchor, open, () => setOpen(false))
       const current = optionValue(option, t)
       const caption = t(`composer.${optionLabel(option)}`)
       // The model label is self-describing; every other option keeps a caption
@@ -1077,8 +1269,32 @@ window.__ModuleLoader__.load({
           onError?.(error?.message ?? String(error))
         }
       }
-      return h('div', { className: 'acp-anchor', ref: anchor },
-        h('button', {
+      const items = []
+      let selectedId
+      choices.forEach((entry, index) => {
+        const previous = index > 0 ? choices[index - 1] : undefined
+        if (typeof entry.group === 'string' && entry.group !== '' && entry.group !== previous?.group) {
+          items.push({ type: 'label', id: `group-${index}`, text: entry.group })
+        }
+        const id = String(index)
+        if (entry.value === option.currentValue) selectedId = id
+        items.push({ id, label: String(entry.name ?? entry.value) })
+      })
+
+      return h(PopupMenu, {
+        open,
+        onClose: () => setOpen(false),
+        align,
+        side: 'top',
+        title: option.name ?? caption,
+        items,
+        selectedId,
+        onSelect: id => {
+          const entry = choices[Number(id)]
+          if (entry !== undefined) void choose(entry.value)
+        },
+        anchor: h('button', {
+          ref: anchor,
           type: 'button',
           className: 'acp-chip acp-chip-config',
           'aria-haspopup': 'menu',
@@ -1094,27 +1310,8 @@ window.__ModuleLoader__.load({
         h('span', { className: 'acp-chip-icon', 'aria-hidden': true }, h(ConfigIcon, { category: option.category })),
         showCaption ? h('span', { className: 'acp-chip-caption' }, caption) : null,
         h('span', { className: 'acp-chip-label' }, String(current)),
-        h(Chevron, { open })),
-        open
-          ? h('div', { className: 'acp-menu', 'data-align': align, role: 'menu' },
-            h('div', { className: 'acp-menu-title' }, option.name ?? caption),
-            ...choices.map((entry, index) => {
-              const previous = index > 0 ? choices[index - 1] : undefined
-              const showGroup = typeof entry.group === 'string' && entry.group !== '' && entry.group !== previous?.group
-              return h(React.Fragment, { key: `${entry.value}-${index}` },
-                showGroup ? h('div', { className: 'acp-menu-group' }, entry.group) : null,
-                h('button', {
-                  type: 'button',
-                  role: 'menuitemradio',
-                  'aria-checked': entry.value === option.currentValue,
-                  className: 'acp-menu-item',
-                  onMouseDown: keepFocus,
-                  onClick: () => { void choose(entry.value) },
-                },
-                h('span', { className: 'acp-chip-label' }, String(entry.name ?? entry.value)),
-                entry.value === option.currentValue ? h(CheckMark) : null))
-            }))
-          : null)
+        h(GlyphChevron, { open })),
+      })
     }
 
     /** ACP session modes as the native select chip on the toolbar's left. */
@@ -1122,7 +1319,6 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = React.useState(false)
       const [align, setAlign] = React.useState('right')
       const anchor = React.useRef(null)
-      useOutsideClose(anchor, open, () => setOpen(false))
       const available = Array.isArray(modes?.availableModes) ? modes.availableModes : []
       const current = available.find(mode => mode.id === currentModeId)
         ?? available.find(mode => mode.id === modes?.currentModeId)
@@ -1137,8 +1333,17 @@ window.__ModuleLoader__.load({
           onError?.(error?.message ?? String(error))
         }
       }
-      return h('div', { className: 'acp-anchor', ref: anchor },
-        h('button', {
+      return h(PopupMenu, {
+        open,
+        onClose: () => setOpen(false),
+        align,
+        side: 'top',
+        title: t('composer.mode'),
+        items: available.map(mode => ({ id: mode.id, label: mode.name })),
+        selectedId: current.id,
+        onSelect: id => { void choose(id) },
+        anchor: h('button', {
+          ref: anchor,
           type: 'button',
           className: 'acp-chip acp-chip-mode',
           title: `${t('composer.mode')} · ${current.name}`,
@@ -1153,23 +1358,8 @@ window.__ModuleLoader__.load({
         },
         h('span', { className: 'acp-chip-icon', 'aria-hidden': true }, h(ModeIcon)),
         h('span', { className: 'acp-chip-label' }, current.name),
-        h(Chevron, { open })),
-        open
-          ? h('div', { className: 'acp-menu', 'data-align': align, role: 'menu' },
-            h('div', { className: 'acp-menu-title' }, t('composer.mode')),
-            ...available.map(mode => h('button', {
-              key: mode.id,
-              type: 'button',
-              role: 'menuitemradio',
-              'aria-checked': mode.id === current.id,
-              className: 'acp-menu-item',
-              title: mode.description,
-              onMouseDown: keepFocus,
-              onClick: () => { void choose(mode.id) },
-            },
-            h('span', { className: 'acp-chip-label' }, mode.name),
-            mode.id === current.id ? h(CheckMark) : null)))
-          : null)
+        h(GlyphChevron, { open })),
+      })
     }
 
     /** The agent's plan as a compact chip with a checklist menu. */
@@ -1177,11 +1367,16 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = React.useState(false)
       const [align, setAlign] = React.useState('right')
       const anchor = React.useRef(null)
-      useOutsideClose(anchor, open, () => setOpen(false))
       const done = plan.filter(entry => entry.status === 'completed').length
       const current = plan.find(entry => entry.status === 'in_progress')
-      return h('div', { className: 'acp-anchor', ref: anchor },
-        h('button', {
+      return h(PopupMenu, {
+        open,
+        onClose: () => setOpen(false),
+        align,
+        side: 'top',
+        title: t('composer.plan'),
+        anchor: h('button', {
+          ref: anchor,
           type: 'button',
           className: 'acp-chip acp-chip-plan',
           title: current?.content ?? t('composer.plan'),
@@ -1196,56 +1391,54 @@ window.__ModuleLoader__.load({
         },
         h('span', { className: 'acp-chip-caption' }, t('composer.plan')),
         h('span', { className: 'acp-chip-label' }, `${done}/${plan.length}`),
-        h(Chevron, { open })),
-        open
-          ? h('div', { className: 'acp-menu', 'data-align': align, role: 'menu' },
-            h('div', { className: 'acp-menu-title' }, t('composer.plan')),
-            ...plan.map((entry, index) => h('div', {
-              key: `${index}-${entry.content.slice(0, 16)}`,
-              className: 'acp-plan-row',
-              role: 'listitem',
-            },
-            h('span', { className: 'acp-plan-status', 'data-status': entry.status, 'aria-hidden': true },
-              entry.status === 'completed' ? '✓' : entry.status === 'in_progress' ? '●' : '○'),
-            h('span', { className: 'acp-plan-text' }, entry.content),
-            entry.priority === 'high' ? h('span', { className: 'acp-plan-priority' }, t('composer.priorityHigh')) : null)))
-          : null)
+        h(GlyphChevron, { open })),
+        children: plan.map((entry, index) => h('div', {
+          key: `${index}-${entry.content.slice(0, 16)}`,
+          className: 'acp-plan-row',
+          role: 'listitem',
+        },
+        h('span', { className: 'acp-plan-status', 'data-status': entry.status, 'aria-hidden': true },
+          entry.status === 'completed' ? '✓' : entry.status === 'in_progress' ? '●' : '○'),
+        h('span', { className: 'acp-plan-text' }, entry.content),
+        entry.priority === 'high' ? h('span', { className: 'acp-plan-priority' }, t('composer.priorityHigh')) : null)),
+      })
     }
 
-    /** The agent's commands: a 28px selection circle, like the native + control. */
+    /** The agent's commands: a 32px selection circle matching the native + control. */
     function CommandsButton({ commands, t, keepFocus, onInsert }) {
       const [open, setOpen] = React.useState(false)
       const [align, setAlign] = React.useState('left')
       const anchor = React.useRef(null)
-      useOutsideClose(anchor, open, () => setOpen(false))
-      return h('div', { className: 'acp-anchor', ref: anchor },
-        h('button', {
-          type: 'button',
-          className: 'acp-add',
-          title: t('composer.commands'),
-          'aria-label': t('composer.commands'),
-          'aria-haspopup': 'menu',
-          'aria-expanded': open,
-          onMouseDown: keepFocus,
-          onClick: () => {
-            if (open !== true) setAlign(menuAlignOf(anchor))
-            setOpen(value => !value)
-          },
-        }, h(PlusIcon)),
-        open
-          ? h('div', { className: 'acp-menu acp-menu-commands', 'data-align': align, role: 'menu' },
-            h('div', { className: 'acp-menu-title' }, t('composer.commands')),
-            ...commands.map(command => h('button', {
-              key: command.name,
-              type: 'button',
-              role: 'menuitem',
-              className: 'acp-menu-item acp-command-item',
-              onMouseDown: keepFocus,
-              onClick: () => { setOpen(false); onInsert(command.name) },
-            },
+      const trigger = h('button', {
+        ref: anchor,
+        type: 'button',
+        className: 'acp-add',
+        title: t('composer.commands'),
+        'aria-label': t('composer.commands'),
+        'aria-haspopup': 'menu',
+        'aria-expanded': open,
+        onMouseDown: keepFocus,
+        onClick: () => {
+          if (open !== true) setAlign(menuAlignOf(anchor))
+          setOpen(value => !value)
+        },
+      }, h(GlyphPlus))
+      return h(PopupMenu, {
+        open,
+        onClose: () => setOpen(false),
+        align,
+        side: 'top',
+        title: t('composer.commands'),
+        listClassName: 'acp-menu-commands',
+        items: commands.map(command => ({
+          id: command.name,
+          label: h('span', { className: 'acp-command-wrap' },
             h('span', { className: 'acp-command-name' }, `/${command.name}`),
-            command.description !== '' ? h('span', { className: 'acp-command-description' }, command.description) : null)))
-          : null)
+            command.description !== '' ? h('span', { className: 'acp-command-description' }, command.description) : null),
+        })),
+        onSelect: name => { setOpen(false); onInsert(name) },
+        anchor: h(WithTooltip, { label: t('composer.commands') }, trigger),
+      })
     }
 
     function isAllowOption(option) {
@@ -1280,34 +1473,30 @@ window.__ModuleLoader__.load({
         return option.name ?? option.optionId
       }
       return h('div', { className: 'acp-permission' },
-        h('div', { className: 'acp-permission-title' }, t('composer.permission')),
+        h('div', { className: 'acp-permission-title' },
+          h(StatusDot, { state: 'connecting' }),
+          t('composer.permission')),
         h('div', { className: 'acp-permission-text' },
           permission.title !== '' ? permission.title : t('composer.permissionHint', { tool: permission.toolCallId })),
         detail !== undefined
           ? h('pre', { className: 'acp-tool-pre' }, typeof detail === 'string' ? detail : JSON.stringify(detail, null, 2))
           : null,
         h('div', { className: 'acp-permission-actions' },
-          ...reject.map(option => h('button', {
+          ...reject.map(option => h(NativeButton, {
             key: option.optionId,
-            type: 'button',
-            className: 'acp-button',
-            'data-variant': 'ghost',
+            variant: 'outline',
             disabled: busy,
             onClick: () => { void answer(option.optionId) },
           }, label(option))),
-          ...allow.map(option => h('button', {
+          ...allow.map(option => h(NativeButton, {
             key: option.optionId,
-            type: 'button',
-            className: 'acp-button',
-            'data-variant': 'primary',
+            variant: 'primary',
             disabled: busy,
             onClick: () => { void answer(option.optionId) },
           }, label(option))),
           reject.length === 0
-            ? h('button', {
-              type: 'button',
-              className: 'acp-button',
-              'data-variant': 'ghost',
+            ? h(NativeButton, {
+              variant: 'outline',
               disabled: busy,
               onClick: () => { void answer(null) },
             }, t('composer.cancel'))
@@ -1366,9 +1555,9 @@ window.__ModuleLoader__.load({
       h('span', null, `${reading.percent}%`))
     }
 
-    /** 34px submit circle: send arrow, pending spinner, or stop square. */
+    /** 32px submit circle matching native InputBar geometry: send arrow, spinner, or stop square. */
     function PrimaryButton({ mode, disabled, sending, label, onClick }) {
-      return h('button', {
+      const button = h('button', {
         type: 'button',
         className: 'acp-send',
         title: label,
@@ -1390,6 +1579,7 @@ window.__ModuleLoader__.load({
               d: 'M8.3125 0.980183C8.66767 1.0531 8.97902 1.20418 9.2627 1.43233C9.48724 1.61297 9.73029 1.85793 9.97949 2.10714L14.707 6.83468L13.293 8.24874L9 3.95577V15.0417H7V3.95577L2.70703 8.24874L1.29297 6.83468L6.02051 2.10714C6.26971 1.85793 6.51277 1.61297 6.7373 1.43233C6.97662 1.23986 7.28445 1.04402 7.6875 0.980183C7.8973 0.947006 8.1031 0.95516 8.3125 0.980183Z',
               fill: 'currentColor',
             })))
+      return h(WithTooltip, { label, disabled }, button)
     }
 
     function AcpComposer(props) {
@@ -1596,8 +1786,25 @@ window.__ModuleLoader__.load({
                 h(ModeChip, { modes, currentModeId, t, sessionId, onError: setLocalError, keepFocus }))
               : null,
             h('div', { className: 'acp-trailing' },
-              h('div', { className: 'acp-anchor', ref: agentAnchor },
-                h('button', {
+              h(PopupMenu, {
+                open: menuOpen,
+                onClose: () => setMenuOpen(false),
+                align: menuAlign,
+                side: 'top',
+                title: t('composer.agentMenu'),
+                items: [
+                  { id: 'logs', label: t('composer.logs') },
+                  { type: 'separator', id: 'sep-agent' },
+                  { id: 'detach', label: t('composer.detach'), danger: true, disabled: detaching || running },
+                ],
+                selectedIds: showLogs ? ['logs'] : [],
+                onSelect: (id) => {
+                  setMenuOpen(false)
+                  if (id === 'logs') setShowLogs(value => !value)
+                  else if (id === 'detach') void detach()
+                },
+                anchor: h('button', {
+                  ref: agentAnchor,
                   type: 'button',
                   className: 'acp-chip acp-chip-agent',
                   'aria-haspopup': 'menu',
@@ -1610,29 +1817,10 @@ window.__ModuleLoader__.load({
                     setMenuOpen(value => !value)
                   },
                 },
-                h('span', { className: 'acp-dot', 'data-state': running || sending ? 'busy' : connected ? 'idle' : 'error' }),
+                h(StatusDot, { state: running || sending ? 'busy' : connected ? 'idle' : 'error' }),
                 h('span', { className: 'acp-chip-label' }, backendName),
-                h(Chevron, { open: menuOpen })),
-                menuOpen
-                  ? h('div', { className: 'acp-menu', 'data-align': menuAlign, role: 'menu' },
-                    h('div', { className: 'acp-menu-title' }, t('composer.agentMenu')),
-                    h('button', {
-                      type: 'button',
-                      className: 'acp-menu-item',
-                      onMouseDown: keepFocus,
-                      onClick: () => { setShowLogs(value => !value); setMenuOpen(false) },
-                    },
-                    h('span', { className: 'acp-chip-label' }, t('composer.logs')),
-                    showLogs ? h(CheckMark) : null),
-                    h('button', {
-                      type: 'button',
-                      className: 'acp-menu-item',
-                      'data-danger': 'true',
-                      disabled: detaching || running,
-                      onMouseDown: keepFocus,
-                      onClick: () => { setMenuOpen(false); void detach() },
-                    }, t('composer.detach')))
-                  : null),
+                h(GlyphChevron, { open: menuOpen })),
+              }),
               ...configOptions.map(option => h(ConfigChip, {
                 key: option.id, option, t, sessionId, onError: setLocalError, keepFocus,
               })),
@@ -1641,7 +1829,7 @@ window.__ModuleLoader__.load({
         ),
         h('div', { className: 'acp-dock' },
           h('span', { className: 'acp-status', 'data-tone': status.tone },
-            h('span', { className: 'acp-dot', 'data-state': status.dot }),
+            h(StatusDot, { state: status.dot }),
             status.text),
           reading !== undefined ? h(ContextMeter, { reading, cost: state?.usage?.cost, t }) : null))
     }
@@ -1660,61 +1848,173 @@ window.__ModuleLoader__.load({
       return t('tool.pending')
     }
 
-    function AcpToolView(props) {
-      const { phase, block, callId, toolName, t } = props
-      const [open, setOpen] = React.useState(false)
+    function NativeInput(props) {
+      if (typeof Primitives.Input === 'function') return h(Primitives.Input, props)
+      return h('input', { ...props, className: ['acp-input', props.className].filter(Boolean).join(' ') })
+    }
+
+    function NativeSwitch({ checked, onChange, label }) {
+      if (typeof Primitives.Switch === 'function') {
+        return h(Primitives.Switch, { checked, onChange, label })
+      }
+      return h('input', {
+        type: 'checkbox',
+        checked,
+        'aria-label': label,
+        onChange: event => onChange(event.target.checked),
+      })
+    }
+
+    function toolStatusOf(props) {
+      const { phase, block, callId } = props
       const settled = phase === 'result'
       const args = settled ? parseJson(block?.call?.argsRaw) : parseJson(block?.argsRaw)
       const meta = settled && block?.meta !== null && typeof block?.meta === 'object' ? block.meta.acp : undefined
       const title = meta?.title ?? args?.title ?? callId
       const kind = meta?.kind ?? args?.kind
       const status = meta?.status ?? (settled ? (block?.isError === true ? 'failed' : 'completed') : args?.status ?? 'pending')
-      React.useEffect(() => {
-        if (status === 'failed') setOpen(true)
-      }, [status])
-      if (toolName !== 'acp') return null
+      return { settled, args, meta, title, kind, status }
+    }
+
+    function renderAcpToolBody({ settled, block, textBlocks, diffs, rawInput, rawOutput, status, inspect, t }) {
+      const diffLabels = {
+        codeLabel: t('tool.code'),
+        wrapLabel: t('tool.wrap'),
+        unwrapLabel: t('tool.unwrap'),
+        copy: t('tool.copy'),
+        copied: t('tool.copied'),
+        collapseAria: t('tool.collapse'),
+        expandAria: count => t('tool.expand', { count }),
+        collapse: t('tool.collapse'),
+        expand: count => t('tool.expand', { count }),
+      }
+      return [
+        ...textBlocks.map((text, index) => h('pre', { key: `text-${index}`, className: 'acp-tool-pre' }, text)),
+        diffs.length > 0 && typeof Primitives.DiffBlock === 'function'
+          ? h(Primitives.DiffBlock, {
+            key: 'diffs-native',
+            diffs: diffs.map(diff => ({
+              path: String(diff.path ?? ''),
+              oldText: typeof diff.oldText === 'string' ? diff.oldText : null,
+              newText: typeof diff.newText === 'string' ? diff.newText : '',
+            })),
+            maxLines: 9,
+            labels: diffLabels,
+          })
+          : diffs.map((diff, index) => h('div', { key: `diff-${index}` },
+            h('div', { className: 'acp-tool-meta' }, String(diff.path ?? '')),
+            h('pre', { className: 'acp-tool-pre' }, `${diff.oldText ?? ''}\n→\n${diff.newText ?? ''}`))),
+        rawInput !== undefined
+          ? (typeof Primitives.JsonBlock === 'function'
+            ? h(Primitives.JsonBlock, {
+              key: 'json-in',
+              label: 'input',
+              payload: rawInput,
+              defaultOpen: true,
+              truncatedLabel: total => t('tool.truncated', { total }),
+            })
+            : h('div', { key: 'raw-in' },
+              h('div', { className: 'acp-tool-meta' }, 'input'),
+              h('pre', { className: 'acp-tool-pre' }, typeof rawInput === 'string' ? rawInput : JSON.stringify(rawInput, null, 2))))
+          : null,
+        rawOutput !== undefined
+          ? (typeof Primitives.JsonBlock === 'function'
+            ? h(Primitives.JsonBlock, {
+              key: 'json-out',
+              label: 'output',
+              payload: rawOutput,
+              defaultOpen: true,
+              truncatedLabel: total => t('tool.truncated', { total }),
+            })
+            : h('div', { key: 'raw-out' },
+              h('div', { className: 'acp-tool-meta' }, 'output'),
+              h('pre', { className: 'acp-tool-pre' }, typeof rawOutput === 'string' ? rawOutput : JSON.stringify(rawOutput, null, 2))))
+          : null,
+        settled && block?.error !== undefined
+          ? h('div', { key: 'err', className: 'acp-fail' },
+            `${block.error.name ?? 'error'}${block.error.code === undefined ? '' : ` (${block.error.code})`}`
+            + (block.error.reason === undefined ? '' : `: ${block.error.reason}`))
+          : null,
+        textBlocks.length === 0 && diffs.length === 0 && rawInput === undefined && rawOutput === undefined && !(settled && block?.error !== undefined)
+          ? h('div', { key: 'empty', className: 'acp-tool-meta' }, toolStatusLabel(status, t))
+          : null,
+        typeof inspect === 'function' && typeof Primitives.InspectButton === 'function'
+          ? h(Primitives.InspectButton, { key: 'inspect', label: t('tool.inspect'), onClick: inspect })
+          : null,
+      ]
+    }
+
+    function renderAcpToolView(props, open, toggle) {
+      const { block, callId, inspect, t } = props
+      const { settled, meta, title, kind, status } = toolStatusOf(props)
       const content = Array.isArray(meta?.content) ? meta.content : []
       const textBlocks = content
         .map(entry => entry?.type === 'content' ? entry.content : entry)
         .filter(entry => entry !== null && typeof entry === 'object' && entry.type === 'text')
         .map(entry => String(entry.text ?? ''))
       const diffs = content.filter(entry => entry?.type === 'diff')
-      const rawInput = meta?.rawInput ?? args?.rawInput
+      const rawInput = meta?.rawInput ?? (settled ? parseJson(block?.call?.argsRaw) : parseJson(block?.argsRaw))?.rawInput
       const rawOutput = meta?.rawOutput
-      return h('div', { className: 'acp-root acp-tool', 'data-acp-tool': callId, 'data-state': status },
+      const hasBody = textBlocks.length > 0 || diffs.length > 0 || rawInput !== undefined || rawOutput !== undefined || (settled && block?.error !== undefined)
+      const dotState = status === 'completed' ? 'running' : status === 'failed' ? 'error' : status === 'in_progress' ? 'connecting' : 'idle'
+      const bodyNodes = open
+        ? renderAcpToolBody({ settled, block, textBlocks, diffs, rawInput, rawOutput, status, inspect, t })
+        : undefined
+
+      if (typeof Primitives.DisclosureRow === 'function') {
+        return h('div', { className: 'acp-root acp-tool', 'data-inspect-scope': '', 'data-acp-tool': callId, 'data-state': status },
+          h(Primitives.DisclosureRow, {
+            icon: h(StatusDot, { state: dotState }),
+            title: String(title),
+            open: open && hasBody,
+            expandable: hasBody,
+            running: status === 'in_progress' || status === 'pending',
+            expandOnRowClick: true,
+            keepContentWhenOpen: true,
+            onToggle: toggle,
+            collapsedContent: h('span', { className: 'acp-tool-summary' },
+              kind !== undefined && kind !== '' ? h('span', { className: 'acp-tool-kind' }, String(kind)) : null,
+              h('span', { className: 'acp-tool-meta' }, toolStatusLabel(status, t))),
+          }, open && hasBody ? h('div', { className: 'acp-tool-body-native' }, ...(bodyNodes ?? [])) : undefined))
+      }
+
+      return h('div', { className: 'acp-root acp-tool', 'data-inspect-scope': '', 'data-acp-tool': callId, 'data-state': status },
         h('div', {
           className: 'acp-tool-head', role: 'button', tabIndex: 0,
-          onClick: () => setOpen(value => !value),
-          onKeyDown: (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setOpen(value => !value) } },
+          onClick: toggle,
+          onKeyDown: (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle() } },
           'aria-expanded': open,
           title: open ? t('tool.hide') : t('tool.show'),
         },
-        h('span', { className: 'acp-dot', 'data-state': status === 'completed' ? 'running' : status === 'failed' ? 'error' : status === 'in_progress' ? 'connecting' : 'idle' }),
+        h(StatusDot, { state: dotState }),
         h('span', { className: 'acp-tool-title' }, String(title)),
         kind !== undefined && kind !== '' ? h('span', { className: 'acp-tool-kind' }, String(kind)) : null,
         h('span', { className: 'acp-spacer' }),
         h('span', { className: 'acp-tool-meta' }, toolStatusLabel(status, t)),
         h('span', { className: 'acp-tool-meta', 'aria-hidden': true }, open ? '▴' : '▾')),
-        open
-          ? h('div', { className: 'acp-tool-body' },
-            ...textBlocks.map((text, index) => h('pre', { key: `text-${index}`, className: 'acp-tool-pre' }, text)),
-            ...diffs.map((diff, index) => h('div', { key: `diff-${index}` },
-              h('div', { className: 'acp-tool-meta' }, String(diff.path ?? '')),
-              h('pre', { className: 'acp-tool-pre' }, `${diff.oldText ?? ''}\n→\n${diff.newText ?? ''}`))),
-            rawInput !== undefined ? h('div', null,
-              h('div', { className: 'acp-tool-meta' }, 'input'),
-              h('pre', { className: 'acp-tool-pre' }, typeof rawInput === 'string' ? rawInput : JSON.stringify(rawInput, null, 2))) : null,
-            rawOutput !== undefined ? h('div', null,
-              h('div', { className: 'acp-tool-meta' }, 'output'),
-              h('pre', { className: 'acp-tool-pre' }, typeof rawOutput === 'string' ? rawOutput : JSON.stringify(rawOutput, null, 2))) : null,
-            settled && block?.error !== undefined
-              ? h('div', { className: 'acp-fail' },
-                `${block.error.name ?? 'error'}${block.error.code === undefined ? '' : ` (${block.error.code})`}`
-                + (block.error.reason === undefined ? '' : `: ${block.error.reason}`))
-              : null,
-            textBlocks.length === 0 && diffs.length === 0 && rawInput === undefined && rawOutput === undefined
-              ? h('div', { className: 'acp-tool-meta' }, toolStatusLabel(status, t)) : null)
-          : null)
+        open ? h('div', { className: 'acp-tool-body' }, ...(bodyNodes ?? [])) : null)
+    }
+
+    function NativeDisclosedToolView(props) {
+      const { expanded, toggle } = props.useDisclosure()
+      return renderAcpToolView(props, expanded === true, toggle)
+    }
+
+    function FallbackDisclosedToolView(props) {
+      const [open, setOpen] = React.useState(false)
+      const { status } = toolStatusOf(props)
+      React.useEffect(() => {
+        if (status === 'failed') setOpen(true)
+      }, [status])
+      return renderAcpToolView(props, open, () => setOpen(value => !value))
+    }
+
+    function AcpToolView(props) {
+      if (props.toolName !== 'acp') return null
+      if (typeof props.useDisclosure === 'function') {
+        return h(NativeDisclosedToolView, props)
+      }
+      return h(FallbackDisclosedToolView, props)
     }
 
     // ------------------------------------------------------------------ settings
@@ -1745,17 +2045,22 @@ window.__ModuleLoader__.load({
         h('div', { className: 'acp-row' },
           h('div', { className: 'acp-field', style: { flex: '2 1 220px' } },
             h('label', null, t('settings.name')),
-            h('input', {
-              className: 'acp-input', value: agent.name,
+            h(NativeInput, {
+              value: agent.name,
               onChange: event => set({ name: event.target.value }),
             })),
-          h('label', { className: 'acp-actions', style: { paddingBottom: 6 } },
-            h('input', { type: 'checkbox', checked: agent.enabled !== false, onChange: event => set({ enabled: event.target.checked }) }),
-            t('settings.enabled'))),
+          h('div', { className: 'acp-switch-row' },
+            h(NativeSwitch, {
+              checked: agent.enabled !== false,
+              label: t('settings.enabled'),
+              onChange: next => set({ enabled: next }),
+            }),
+            h('span', null, t('settings.enabled')))),
         h('div', { className: 'acp-field' },
           h('label', null, t('settings.command')),
-          h('input', {
-            className: 'acp-input', value: agent.command, spellCheck: false,
+          h(NativeInput, {
+            value: agent.command,
+            spellCheck: false,
             onChange: event => set({ command: event.target.value }),
           })),
         h('div', { className: 'acp-field' },
@@ -1776,8 +2081,8 @@ window.__ModuleLoader__.load({
           }),
           envError !== undefined ? h('div', { className: 'acp-fail' }, envError) : null),
         h('div', { className: 'acp-actions' },
-          h('button', { type: 'button', className: 'acp-button', disabled: testing, onClick: () => onTest(index) }, testing ? t('settings.testing') : t('settings.test')),
-          h('button', { type: 'button', className: 'acp-button', 'data-kind': 'reject', onClick: () => onRemove(index) }, t('settings.remove')),
+          h(NativeButton, { variant: 'outline', disabled: testing, onClick: () => onTest(index) }, testing ? t('settings.testing') : t('settings.test')),
+          h(NativeButton, { variant: 'outline', kind: 'reject', onClick: () => onRemove(index) }, t('settings.remove')),
           result !== undefined
             ? h('span', { className: result.ok === true ? 'acp-ok' : 'acp-fail' },
               result.ok === true
@@ -1822,7 +2127,6 @@ window.__ModuleLoader__.load({
           setAgents(payload.agents)
           setStatus(t('settings.saved'))
           await store.refreshSessions().catch(() => {})
-          store.chainRefresh?.()
         } catch (saveError) {
           setError(t('settings.saveFail', { message: saveError.message ?? String(saveError) }))
         } finally {
@@ -1863,9 +2167,8 @@ window.__ModuleLoader__.load({
             onTest: (testedIndex) => { void test(testedIndex) },
           })),
         h('div', { className: 'acp-actions' },
-          h('button', {
-            type: 'button',
-            className: 'acp-button',
+          h(NativeButton, {
+            variant: 'outline',
             onClick: () => setAgents(current => [...current, {
               id: `agent-${Date.now().toString(36)}`,
               name: 'New agent',
@@ -1875,9 +2178,8 @@ window.__ModuleLoader__.load({
               enabled: true,
             }]),
           }, t('settings.add')),
-          h('button', {
-            type: 'button',
-            className: 'acp-button',
+          h(NativeButton, {
+            variant: 'outline',
             onClick: () => {
               const examples = Array.isArray(config?.examples) ? config.examples : []
               setAgents(current => {
@@ -1886,8 +2188,8 @@ window.__ModuleLoader__.load({
               })
             },
           }, t('settings.addExample')),
-          h('button', { type: 'button', className: 'acp-button', disabled: saving, onClick: () => { void save() } }, saving ? t('settings.saving') : t('settings.save')),
-          h('button', { type: 'button', className: 'acp-button', onClick: () => { void load() } }, t('common.refresh')),
+          h(NativeButton, { variant: 'primary', disabled: saving, onClick: () => { void save() } }, saving ? t('settings.saving') : t('settings.save')),
+          h(NativeButton, { variant: 'outline', onClick: () => { void load() } }, t('common.refresh')),
           status !== undefined ? h('span', { className: 'acp-ok' }, status) : null),
         error !== undefined ? h('div', { className: 'acp-fail' }, error) : null,
         config?.path !== undefined ? h('div', { className: 'acp-muted' }, t('settings.configPath', { path: config.path })) : null,
@@ -1907,32 +2209,13 @@ window.__ModuleLoader__.load({
         document.head.append(element)
         return () => element.remove()
       }, 'acp-client: stylesheet')
-      // The running glyph of the native session list is a spinner for every
-      // harness agent. ACP sessions use their own pulsing status dot, so the
-      // dynamic rules below replace just that glyph in ACP rows.
-      ctx.effect(() => {
-        const element = document.createElement('style')
-        element.setAttribute('data-plugin', '@local/dsh-acp-client/sidebar-status')
-        document.head.append(element)
-        store.sidebarStyle = element
-        store.sidebarRules = ''
-        store.renderSidebarStatus()
-        return () => {
-          element.remove()
-          if (store.sidebarStyle === element) {
-            store.sidebarStyle = undefined
-            store.sidebarRules = ''
-          }
-        }
-      }, 'acp-client: sidebar status stylesheet')
       const t = ctx.locale.bind(NS)
 
-      // The chain slot needs a fresh registration to re-elect after an attach
-      // or detach changes its synchronous selector.
+      // Register the replacement before disposing the previous one so a
+      // sync re-evaluation cannot momentarily fall through to the native bar.
       let disposeChain
       const mountChain = () => {
-        disposeChain?.()
-        disposeChain = ctx.slots.inject(CHAIN_SLOT, () => ctx.slots.register({
+        const nextDispose = ctx.slots.inject(CHAIN_SLOT, () => ctx.slots.register({
           name: CHAIN_SLOT,
           priority: 10,
           locale: NS,
@@ -1942,6 +2225,8 @@ window.__ModuleLoader__.load({
             return entry === undefined ? null : { backendId: entry.backendId, backendName: entry.backendName }
           },
         }, AcpComposer))
+        disposeChain?.()
+        disposeChain = nextDispose
       }
       store.chainRefresh = mountChain
       mountChain()
@@ -1978,25 +2263,48 @@ window.__ModuleLoader__.load({
         locale: NS,
       }, AgentsSection))
 
-      void store.refreshSessions().catch(() => {})
-      // Poll the roster quickly only while an ACP turn is running; the sidebar
-      // dot for an off-screen ACP session has no composer to drive /state.
+      // Poll quickly while an ACP turn is running (for off-screen sidebar
+      // dots) or while bootstrapping after an early HTTP/auth failure.
       ctx.effect(() => {
         let stopped = false
-        let refreshing = false
         let last = Date.now()
-        const tick = () => {
-          if (stopped || refreshing) return
-          const fast = [...store.sessions.values()].some(entry => entry.running === true)
-          if (!fast && Date.now() - last < 30_000) return
+        let failureCount = 0
+        const retryDelay = () => {
+          const delays = [1000, 2000, 5000, 10_000, 30_000]
+          return delays[Math.min(Math.max(failureCount - 1, 0), delays.length - 1)]
+        }
+        const runRefresh = () => {
+          if (stopped || store.sessionsInFlight !== undefined) return
           last = Date.now()
-          refreshing = true
-          void store.refreshSessions().catch(() => {}).finally(() => { refreshing = false })
+          void store.refreshSessions()
+            .then(() => { failureCount = 0 })
+            .catch(() => { failureCount += 1 })
+        }
+        runRefresh()
+        const tick = () => {
+          if (stopped || store.sessionsInFlight !== undefined) return
+          const fast = [...store.sessions.values()].some(entry => entry.running === true)
+          const bootstrapRetry = !store.sessionsLoaded || store.lastSessionsError !== undefined
+          const interval = fast ? 1000 : bootstrapRetry ? retryDelay() : 30_000
+          if (Date.now() - last + 50 < interval) return
+          runRefresh()
         }
         const timer = window.setInterval(tick, 1000)
+        const onFocus = () => {
+          if (Date.now() - last >= 1000) runRefresh()
+        }
+        const onVisibility = () => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'visible' && Date.now() - last >= 1000) {
+            runRefresh()
+          }
+        }
+        window.addEventListener?.('focus', onFocus)
+        if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', onVisibility)
         return () => {
           stopped = true
           window.clearInterval(timer)
+          window.removeEventListener?.('focus', onFocus)
+          if (typeof document !== 'undefined') document.removeEventListener?.('visibilitychange', onVisibility)
         }
       }, 'acp-client: session roster poll')
     }

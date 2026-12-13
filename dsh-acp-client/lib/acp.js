@@ -61,6 +61,9 @@ function rpcErrorOf(method, error) {
   if (error instanceof AcpError) {
     if (error.code === -32601) return RequestError.methodNotFound(method)
     if (error.code === -32602) return RequestError.invalidParams(error.data, error.message)
+    if (error.code === -32800) return RequestError.requestCancelled(error.data, error.message)
+    if (error.code === -32002) return RequestError.resourceNotFound(error.data?.uri)
+    if (error.code === -32000) return RequestError.authRequired(error.data, error.message)
     return new RequestError(error.code ?? -32603, error.message, error.data)
   }
   return error
@@ -116,7 +119,10 @@ export class AcpConnection extends EventEmitter {
         })
       })
     for (const method of CLIENT_REQUEST_METHODS) {
-      this.#app.onRequest(method, request => this.#dispatch(method, request.params))
+      this.#app.onRequest(method, request => this.#dispatch(method, request.params, {
+        signal: request.signal,
+        requestId: request.requestId,
+      }))
     }
   }
 
@@ -146,6 +152,8 @@ export class AcpConnection extends EventEmitter {
       stdio: ['pipe', 'pipe', 'pipe'],
     })
     this.#child = child
+    // Avoid unhandled stream 'error' events (e.g. EPIPE when closing stdin as the child exits).
+    child.stdin.on('error', () => {})
     // stdout stays binary: the SDK's ndJsonStream reads bytes from the web
     // stream. Setting an encoding here would hand it strings and stall.
     child.stderr.setEncoding('utf8')
@@ -182,7 +190,7 @@ export class AcpConnection extends EventEmitter {
   /**
    * Register the handler for one agent→client request.
    * @param {string} method wire method name
-   * @param {(params: any) => Promise<unknown>} handler result payload or throw AcpError
+   * @param {(params: any, context?: { signal?: AbortSignal, requestId?: string | number | null }) => Promise<unknown>} handler result payload or throw AcpError
    * @returns unregister function
    */
   onRequest(method, handler) {
@@ -238,8 +246,14 @@ export class AcpConnection extends EventEmitter {
       clientCapabilities: capabilities,
       clientInfo: { name: this.clientName, version: this.clientVersion },
     })
+    const negotiated = response?.protocolVersion
+    if (negotiated !== ACP_PROTOCOL_VERSION) {
+      const detail = negotiated === undefined ? 'missing' : String(negotiated)
+      await this.shutdown().catch(() => {})
+      throw new AcpError(`unsupported ACP protocol version "${detail}" (expected ${ACP_PROTOCOL_VERSION})`)
+    }
     this.initialized = true
-    this.protocolVersion = response?.protocolVersion
+    this.protocolVersion = negotiated
     this.agentInfo = response?.agentInfo
     this.agentCapabilities = response?.agentCapabilities ?? {}
     this.authMethods = Array.isArray(response?.authMethods) ? response.authMethods : []
@@ -317,15 +331,21 @@ export class AcpConnection extends EventEmitter {
     this.#child = undefined
   }
 
-  async #dispatch(method, params) {
+  async #dispatch(method, params, context) {
     const handler = this.#handlers.get(method)
     if (handler === undefined) {
       if (method === methods.client.session.requestPermission) return permissionResponse(null)
       throw RequestError.methodNotFound(method)
     }
     try {
-      return await handler(params)
+      return await handler(params, context)
     } catch (error) {
+      if (context?.signal?.aborted) {
+        if (error instanceof RequestError && error.code === -32800) throw error
+        if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') {
+          throw RequestError.requestCancelled(context.signal.reason)
+        }
+      }
       throw rpcErrorOf(method, error)
     }
   }
@@ -344,7 +364,15 @@ export async function readTextFileWithin(root, path, line, limit) {
   const { readFile } = await import('node:fs/promises')
   const { resolve, isAbsolute } = await import('node:path')
   const target = isAbsolute(path) ? path : resolve(root, path)
-  const text = await readFile(target, 'utf8')
+  let text
+  try {
+    text = await readFile(target, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      throw new AcpError(`file not found: ${path}`, { code: -32002, data: { uri: path } })
+    }
+    throw error
+  }
   const lines = text.split('\n')
   const start = Math.max(1, line ?? 1) - 1
   const end = limit === undefined || limit === null ? lines.length : start + limit
@@ -372,7 +400,7 @@ export async function writeTextFileWithin(root, path, content) {
   }
   const realTarget = join(parentReal, basename(target))
   const rel = relative(rootReal, realTarget)
-  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
+  if (rel === '' || rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel)) {
     throw new AcpError(`refused to write outside the session workspace: ${path}`, { code: -32602 })
   }
   await mkdir(dirname(realTarget), { recursive: true })
