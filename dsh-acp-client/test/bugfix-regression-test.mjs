@@ -388,6 +388,7 @@ async function mountClientBundle(fetchImpl, { primitives, basePath } = {}) {
     slotDropEvents,
     styles,
     intervals,
+    pointerdownListenersCount: () => docListeners.get('pointerdown')?.size ?? 0,
     emitFocus: () => {
       for (const fn of windowListeners.get('focus') ?? []) fn()
     },
@@ -1358,6 +1359,8 @@ app.connect(stream)
     Input: function MockInput(props) { return { kind: 'Input', props } },
     Switch: function MockSwitch(props) { return { kind: 'Switch', props } },
     Tooltip: function MockTooltip(props) { return { kind: 'Tooltip', props } },
+    CommandText: function MockCommandText(props) { return { kind: 'CommandText', props } },
+    CodeBlock: function MockCodeBlock(props) { return { kind: 'CodeBlock', props } },
     IconPlusOutlineMedium: function MockPlus(props) { return { kind: 'IconPlus', props } },
     IconChevronDownOutlineRegular: function MockChevron(props) { return { kind: 'IconChevron', props } },
   }
@@ -1498,6 +1501,19 @@ app.connect(stream)
       dotPrimitiveNode?.props?.state === 'ongoing',
       JSON.stringify(dotPrimitiveNode?.props))
 
+    // AcpComposer agent menu keeps only Logs (no Detach) and avoids pointerdown outside-close race with portaled Menu
+    const compAgentPopup = findNode(compInst.lastTree, n => typeof n.type === 'function' && n.type.name === 'PopupMenu' && n.props?.title === 'composer.agentMenu')
+    compAgentPopup?.props?.anchor?.props?.onClick?.()
+    const compAgentPopupInst = compAgentPopup === undefined ? undefined : c6.reactHarness.mount(compAgentPopup.type, compAgentPopup.props)
+    const compAgentIds = compAgentPopup?.props?.items?.map(item => item.id) ?? []
+    check('AcpComposer agent menu omits detach and installs no conflicting pointerdown listener',
+      compAgentIds.length === 1 && compAgentIds[0] === 'logs' && c6.pointerdownListenersCount() === 0,
+      `ids=${JSON.stringify(compAgentIds)} listeners=${c6.pointerdownListenersCount()}`)
+    compAgentPopupInst?.unmount()
+    compAgentPopup?.props?.onSelect?.('logs')
+    check('selecting Logs in AcpComposer agent menu reveals ACP logs banner',
+      JSON.stringify(compInst.lastTree).includes('composer.logsHint'))
+
     // Native portal Menu in BackendPicker
     const pickerInst6 = c6.reactHarness.mount(Picker6, {
       sessionId: 'blank-s6',
@@ -1595,6 +1611,210 @@ app.connect(stream)
     dotInst6.unmount()
   } finally {
     c6.cleanup()
+  }
+
+  // ===========================================================================
+  // 7. Batch 3 fixes: PermissionPanel alignment + shortcuts & IME guard
+  // ===========================================================================
+  console.log('7. PermissionPanel native alignment, Enter/Esc shortcuts & IME composition guards')
+  const permPosts = []
+  const promptPosts = []
+  let activePermission7 = {
+    id: 'perm-1',
+    toolCallId: 'tc-perm',
+    title: 'Run git status',
+    toolCall: { toolCallId: 'tc-perm', title: 'Run git status', rawInput: { cmd: 'git status' } },
+    options: [
+      { optionId: 'reject-once', kind: 'reject_once', name: 'Reject' },
+      { optionId: 'allow-always', kind: 'allow_always', name: 'Always allow' },
+      { optionId: 'allow-once', kind: 'allow_once', name: 'Allow once' },
+    ],
+  }
+  const c7 = await mountClientBundle(async (url, init) => {
+    if (String(url).endsWith('/sessions')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            sessions: {
+              'sess-ime': { backendId: 'agy', backendName: 'Antigravity', status: 'idle', running: false, lastTurn: null },
+            },
+            backends: [{ id: 'agy', name: 'Antigravity' }],
+          }
+        },
+      }
+    }
+    if (String(url).includes('/state?')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            state: {
+              attached: true,
+              sessionId: 'sess-ime',
+              backendId: 'agy',
+              backendName: 'Antigravity',
+              running: false,
+              status: 'idle',
+              permissions: activePermission7 === null ? [] : [activePermission7],
+              configOptions: [],
+              modes: null,
+              commands: [],
+            },
+          }
+        },
+      }
+    }
+    if (String(url).endsWith('/permission')) {
+      permPosts.push(JSON.parse(init?.body ?? '{}'))
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true }
+        },
+      }
+    }
+    if (String(url).endsWith('/prompt')) {
+      promptPosts.push(JSON.parse(init?.body ?? '{}'))
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true }
+        },
+      }
+    }
+    throw new Error(`unexpected fetch in s7: ${url}`)
+  }, { primitives: P })
+
+  try {
+    await new Promise(resolve => setTimeout(resolve, 20))
+    const Composer7 = c7.slotEntries.get('conversation.composer')[0].component
+    const comp7 = c7.reactHarness.mount(Composer7, {
+      sessionId: 'sess-ime',
+      matched: { backendId: 'agy', backendName: 'Antigravity' },
+      t: k => k,
+    })
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    const findNode7 = (node, pred) => {
+      if (node === null || node === undefined || typeof node !== 'object') return undefined
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const hit = findNode7(item, pred)
+          if (hit !== undefined) return hit
+        }
+        return undefined
+      }
+      if (pred(node)) return node
+      const kids = Array.isArray(node.props?.children) ? node.props.children : [node.props?.children]
+      for (const child of kids) {
+        const hit = findNode7(child, pred)
+        if (hit !== undefined) return hit
+      }
+      if (typeof node.type === 'function' && !node.type.name?.startsWith('Mock') && node.type.name !== 'PopupMenu') {
+        try { return findNode7(node.type(node.props), pred) } catch { /* skip stateful */ }
+      }
+      return undefined
+    }
+
+    const permWrapper = findNode7(comp7.lastTree, n => typeof n.type === 'function' && n.type.name === 'PermissionPanel')
+    const cardNode7 = findNode7(comp7.lastTree, n => n.props?.className === 'acp-card')
+    const cardContainsPerm = findNode7(cardNode7, n => typeof n.type === 'function' && n.type.name === 'PermissionPanel') !== undefined
+    check('PermissionPanel mounts as native sibling card outside .acp-card',
+      permWrapper !== undefined && !cardContainsPerm)
+
+    const permInst7 = c7.reactHarness.mount(permWrapper.type, permWrapper.props)
+    const permStripDot = findNode7(findNode7(permInst7.lastTree, n => n.props?.className === 'acp-permission-strip'), n => n.type === P.StateDot)
+    const permBody = findNode7(permInst7.lastTree, n => n.props?.className === 'acp-permission-body')
+    const permJson = findNode7(permInst7.lastTree, n => n.type === P.JsonBlock)
+    const rejectBtn = findNode7(permInst7.lastTree, n => n.type === P.Button && n.props?.className?.includes('acp-button-reject'))
+    check('PermissionPanel mirrors ApprovalCard strip, body, JsonBlock detail, and md buttons',
+      permStripDot?.props?.state === 'warning'
+        && permBody?.props?.tabIndex === 0
+        && permJson?.props?.payload?.cmd === 'git status'
+        && rejectBtn?.props?.size === 'md')
+
+    // IME guards & Enter/Esc shortcuts on PermissionPanel
+    let preventCount = 0
+    const mkKey = (key, extra = {}) => ({
+      key,
+      preventDefault: () => { preventCount += 1 },
+      stopPropagation: () => {},
+      target: { closest: () => null },
+      ...extra,
+    })
+    permInst7.lastTree.props.onCompositionStartCapture()
+    permInst7.lastTree.props.onKeyDown(mkKey('Enter'))
+    permInst7.lastTree.props.onCompositionEndCapture()
+    permInst7.lastTree.props.onKeyDown(mkKey('Enter'))
+    permInst7.lastTree.props.onKeyUpCapture()
+    permInst7.lastTree.props.onKeyDown(mkKey('Enter', { keyCode: 229 }))
+    check('PermissionPanel ignores Enter during active IME and same-tick compositionend',
+      permPosts.length === 0)
+
+    // Button target lets button click own Enter without double-submit
+    permInst7.lastTree.props.onKeyDown(mkKey('Enter', { target: { closest: sel => sel.includes('button') ? {} : null } }))
+    check('PermissionPanel leaves Enter on button targets to native click', permPosts.length === 0)
+
+    // Clean Enter picks allow_once (not allow_always); Esc picks reject_once
+    permInst7.lastTree.props.onKeyDown(mkKey('Enter'))
+    await new Promise(resolve => setTimeout(resolve, 20))
+    permInst7.lastTree.props.onKeyDown(mkKey('Escape'))
+    await new Promise(resolve => setTimeout(resolve, 20))
+    check('PermissionPanel Enter picks allow_once and Esc picks reject_once',
+      permPosts.length === 2 && permPosts[0].optionId === 'allow-once' && permPosts[1].optionId === 'reject-once' && preventCount >= 2,
+      JSON.stringify(permPosts))
+
+    // Single-line string detail -> CommandText; multi-line string -> CodeBlock
+    permInst7.render({
+      ...permWrapper.props,
+      permission: {
+        ...activePermission7,
+        toolCall: { toolCallId: 'tc-cmd', title: 'Run shell command', rawInput: 'npm test' },
+      },
+    })
+    const cmdTextNode = findNode7(permInst7.lastTree, n => n.type === P.CommandText)
+    permInst7.render({
+      ...permWrapper.props,
+      permission: {
+        ...activePermission7,
+        toolCall: { toolCallId: 'tc-multi', title: 'Run multiline', rawInput: 'echo 1\necho 2' },
+      },
+    })
+    const codeBlockNode = findNode7(permInst7.lastTree, n => n.type === P.CodeBlock)
+    check('PermissionPanel renders single-line detail via CommandText and multi-line via CodeBlock',
+      cmdTextNode?.props?.text === 'npm test'
+        && codeBlockNode?.props?.code === 'echo 1\necho 2'
+        && codeBlockNode?.props?.showHeader === false)
+    permInst7.unmount()
+
+    // AcpComposer textarea IME composition + same-tick Enter guard
+    const textarea7 = findNode7(comp7.lastTree, n => n.type === 'textarea')
+    textarea7.props.onChange({ target: { value: '你好' } })
+    const taAfterDraft = findNode7(comp7.lastTree, n => n.type === 'textarea')
+    taAfterDraft.props.onCompositionStartCapture()
+    taAfterDraft.props.onKeyDown({ key: 'Enter', shiftKey: false, preventDefault() {} })
+    taAfterDraft.props.onCompositionEndCapture()
+    taAfterDraft.props.onKeyDown({ key: 'Enter', shiftKey: false, preventDefault() {} })
+    check('AcpComposer blocks Enter during composition and same-tick compositionend',
+      promptPosts.length === 0)
+
+    taAfterDraft.props.onKeyUpCapture()
+    taAfterDraft.props.onKeyDown({ key: 'Enter', shiftKey: false, preventDefault() {} })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    check('AcpComposer sends draft on clean Enter after composition keyup',
+      promptPosts.length === 1 && promptPosts[0].text === '你好',
+      JSON.stringify(promptPosts))
+
+    comp7.unmount()
+  } finally {
+    c7.cleanup()
   }
 } finally {
   await rm(work, { recursive: true, force: true })

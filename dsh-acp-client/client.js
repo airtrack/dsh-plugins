@@ -42,7 +42,6 @@ window.__ModuleLoader__.load({
       'composer.cancel': 'Cancel',
       'composer.logs': 'Logs',
       'composer.logsHint': 'Recent ACP requests and agent stderr. Copy this when reporting a problem.',
-      'composer.detach': 'Detach agent',
       'composer.model': 'Model',
       'composer.effort': 'Reasoning',
       'composer.mode': 'Mode',
@@ -139,7 +138,6 @@ window.__ModuleLoader__.load({
       'composer.cancel': '取消',
       'composer.logs': '日志',
       'composer.logsHint': '最近的 ACP 请求与 Agent stderr。反馈问题时可以复制这段。',
-      'composer.detach': '移除 Agent',
       'composer.model': '模型',
       'composer.effort': '推理',
       'composer.mode': '模式',
@@ -436,14 +434,6 @@ window.__ModuleLoader__.load({
         this.bumpSession(sessionId)
         return payload.state
       },
-      async detach(sessionId) {
-        const payload = await api('/detach', { method: 'POST', body: { sessionId } })
-        this.states.delete(sessionId)
-        this.drafts.delete(sessionId)
-        await this.refreshSessions()
-        this.bumpSession(sessionId)
-        return payload.state
-      },
       async prompt(sessionId, text) {
         await api('/prompt', { method: 'POST', body: { sessionId, text } })
         this.setSessionRunning(sessionId, true)
@@ -704,14 +694,43 @@ window.__ModuleLoader__.load({
 .acp-chevron { flex: none; color: var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary, inherit)); transition: transform 120ms ease; }
 .acp-chevron[data-open="true"] { transform: rotate(180deg); }
 .acp-permission {
-  display: flex; flex-direction: column; gap: 8px; margin: 0 8px; padding: 10px 12px;
-  border: .5px solid var(--dsw-alias-state-warn-secondary, rgba(217,160,58,.5));
-  border-radius: var(--dsw-radius-md, 12px);
-  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d9a03a) 8%, transparent);
+  display: flex; flex-direction: column; width: 100%; max-width: var(--dsh-composer-card-max-width, 912px);
+  overflow: hidden; box-sizing: border-box; margin: 0 0 8px;
+  border: 1px solid var(--dsw-alias-state-warn-secondary, rgba(217,160,58,.5));
+  border-radius: var(--dsw-radius-xl, 16px);
+  background: var(--dsw-specific-input-major, var(--dsw-alias-bg-layer-1, #1b1b1f));
+  box-shadow: var(--dsw-shadow-lv2, 0 1px 2px rgba(0,0,0,.06));
 }
-.acp-permission-title { display: flex; align-items: center; gap: 6px; font-size: 13px; line-height: 20px; font-weight: 500; color: var(--dsw-alias-label-primary, inherit); }
-.acp-permission-text { font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary, inherit); word-break: break-word; }
-.acp-permission-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.acp-permission-strip {
+  display: flex; align-items: center; gap: 8px; padding: 10px 16px;
+  background: var(--dsw-alias-state-warn-tertiary, color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d9a03a) 12%, transparent));
+  color: var(--dsw-alias-state-warn-primary, #d9a03a); font-size: 13px; line-height: 18px; font-weight: 500;
+}
+.acp-permission-body {
+  display: flex; flex-direction: column; gap: 6px; box-sizing: border-box;
+  max-height: var(--dsh-composer-text-max-height, 336px); overflow-y: auto; padding: 12px 16px 0;
+}
+.acp-permission-body:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, #4d8dff));
+  outline-offset: -2px;
+}
+.acp-permission-headline {
+  color: var(--dsw-alias-label-primary, inherit); font-size: 15px; font-weight: 500;
+  line-height: 24px; word-break: break-word;
+}
+.acp-permission-command {
+  color: var(--dsw-alias-label-tertiary, inherit);
+  font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 13px; line-height: 20px; word-break: break-all;
+}
+.acp-permission-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; padding: 14px 16px; }
+@media (hover: hover) {
+  .acp-permission .acp-button-reject:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover-danger, rgba(229,84,75,.12));
+    color: var(--dsw-alias-state-error-primary, #e5544b);
+    --dsh-button-outline-color: transparent;
+  }
+}
 .acp-button {
   box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
   height: 28px; padding: 0 10px; border: none; border-radius: var(--dsw-radius-sm, 8px);
@@ -916,6 +935,50 @@ window.__ModuleLoader__.load({
         document.addEventListener('pointerdown', onPointer, true)
         return () => document.removeEventListener('pointerdown', onPointer, true)
       }, [open, ref, close])
+    }
+
+    /** Guard Enter/Escape handlers against active IME and same-tick compositionend commits. */
+    function useCompositionGuard() {
+      const composing = React.useRef(false)
+      const ended = React.useRef(false)
+      const clearTimer = React.useRef(undefined)
+      React.useEffect(() => () => {
+        if (clearTimer.current !== undefined) window.clearTimeout(clearTimer.current)
+      }, [])
+      return {
+        isActive(event) {
+          return composing.current
+            || ended.current
+            || event?.nativeEvent?.isComposing === true
+            || event?.keyCode === 229
+        },
+        handlers: {
+          onCompositionStartCapture() {
+            if (clearTimer.current !== undefined) {
+              window.clearTimeout(clearTimer.current)
+              clearTimer.current = undefined
+            }
+            composing.current = true
+            ended.current = false
+          },
+          onCompositionEndCapture() {
+            composing.current = false
+            ended.current = true
+            if (clearTimer.current !== undefined) window.clearTimeout(clearTimer.current)
+            clearTimer.current = window.setTimeout(() => {
+              ended.current = false
+              clearTimer.current = undefined
+            }, 0)
+          },
+          onKeyUpCapture() {
+            if (clearTimer.current !== undefined) {
+              window.clearTimeout(clearTimer.current)
+              clearTimer.current = undefined
+            }
+            ended.current = false
+          },
+        },
+      }
     }
 
     // ------------------------------------------------------------------ backend picker
@@ -1448,9 +1511,50 @@ window.__ModuleLoader__.load({
       return /allow|approve/i.test(`${option.optionId ?? ''} ${option.name ?? ''}`)
     }
 
+    function renderJsonValue(label, payload, key, t) {
+      if (typeof Primitives.JsonBlock === 'function') {
+        return h(Primitives.JsonBlock, {
+          key,
+          label,
+          payload,
+          defaultOpen: true,
+          truncatedLabel: total => t('tool.truncated', { total }),
+        })
+      }
+      return h('div', { key },
+        h('div', { className: 'acp-tool-meta' }, label),
+        h('pre', { className: 'acp-tool-pre' }, typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2)))
+    }
+
+    function renderPermissionDetail(detail, headline, t) {
+      if (detail === undefined || detail === null) return null
+      if (typeof detail === 'string') {
+        if (detail === '' || detail === headline) return null
+        if (!detail.includes('\n') && typeof Primitives.CommandText === 'function') {
+          return h(Primitives.CommandText, { text: detail, label: headline, className: 'acp-permission-command' })
+        }
+        if (typeof Primitives.CodeBlock === 'function') {
+          return h(Primitives.CodeBlock, {
+            code: detail,
+            showHeader: false,
+            copyLabel: t('tool.copy'),
+            copiedLabel: t('tool.copied'),
+          })
+        }
+        return h('pre', { className: 'acp-tool-pre' }, detail)
+      }
+      return renderJsonValue('input', detail, 'perm-detail', t)
+    }
+
+    function closestSelector(element, selector) {
+      return typeof element?.closest === 'function' ? element.closest(selector) : null
+    }
+
     function PermissionPanel({ permission, t, sessionId, onError }) {
       const [busy, setBusy] = React.useState(false)
+      const ime = useCompositionGuard()
       const answer = async (optionId) => {
+        if (busy) return
         setBusy(true)
         try {
           await store.answerPermission(sessionId, permission.id, optionId)
@@ -1464,7 +1568,35 @@ window.__ModuleLoader__.load({
       const allow = options.filter(isAllowOption)
       const reject = options.filter(option => !isAllowOption(option))
       const toolCall = permission.toolCall
-      const detail = toolCall?.title ?? toolCall?.rawInput
+      const headline = permission.title !== ''
+        ? permission.title
+        : t('composer.permissionHint', { tool: permission.toolCallId })
+      const rawDetail = toolCall?.rawInput !== undefined
+        ? toolCall.rawInput
+        : (permission.title === '' ? toolCall?.title : undefined)
+      const detailNode = renderPermissionDetail(rawDetail, headline, t)
+      const defaultAllow = allow.find(option => option.kind === 'allow_once')
+        ?? (allow.length === 1 ? allow[0] : undefined)
+      const defaultRejectId = reject.find(option => option.kind === 'reject_once')?.optionId
+        ?? (reject.length === 1 ? reject[0].optionId : reject.length === 0 ? null : undefined)
+      const onKeyDown = (event) => {
+        const element = event.target
+        if (busy || event.defaultPrevented) return
+        if (closestSelector(element, 'input, textarea, select, [contenteditable="true"], [contenteditable=""]') !== null) return
+        if (event.key !== 'Enter' && event.key !== 'Escape') return
+        if (event.key === 'Enter' && closestSelector(element, 'button, a[href], [role="button"]') !== null) return
+        if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+        if (ime.isActive(event)) return
+        if (event.key === 'Enter' && defaultAllow !== undefined) {
+          event.preventDefault()
+          event.stopPropagation()
+          void answer(defaultAllow.optionId)
+        } else if (event.key === 'Escape' && defaultRejectId !== undefined) {
+          event.preventDefault()
+          event.stopPropagation()
+          void answer(defaultRejectId)
+        }
+      }
       const label = (option) => {
         if (option.kind === 'allow_once') return t('composer.allowOnce')
         if (option.kind === 'allow_always') return t('composer.allowAlways')
@@ -1472,35 +1604,49 @@ window.__ModuleLoader__.load({
         if (option.kind === 'reject_once') return t('composer.reject')
         return option.name ?? option.optionId
       }
-      return h('div', { className: 'acp-permission' },
-        h('div', { className: 'acp-permission-title' },
-          h(StatusDot, { state: 'connecting' }),
-          t('composer.permission')),
-        h('div', { className: 'acp-permission-text' },
-          permission.title !== '' ? permission.title : t('composer.permissionHint', { tool: permission.toolCallId })),
-        detail !== undefined
-          ? h('pre', { className: 'acp-tool-pre' }, typeof detail === 'string' ? detail : JSON.stringify(detail, null, 2))
-          : null,
-        h('div', { className: 'acp-permission-actions' },
-          ...reject.map(option => h(NativeButton, {
-            key: option.optionId,
+      return h('div', {
+        className: 'acp-permission',
+        'data-permission-id': permission.id,
+        'aria-busy': busy ? 'true' : undefined,
+        onKeyDown,
+        ...ime.handlers,
+      },
+      h('div', { className: 'acp-permission-strip' },
+        h(StatusDot, { state: busy ? 'busy' : 'connecting' }),
+        t('composer.permission')),
+      h('div', {
+        className: 'acp-permission-body',
+        tabIndex: 0,
+        role: 'group',
+        'aria-label': headline,
+      },
+      h('div', { className: 'acp-permission-headline' }, headline),
+      detailNode),
+      h('div', { className: 'acp-permission-actions' },
+        ...reject.map(option => h(NativeButton, {
+          key: option.optionId,
+          variant: 'outline',
+          size: 'md',
+          kind: 'reject',
+          disabled: busy,
+          onClick: () => { void answer(option.optionId) },
+        }, label(option))),
+        ...allow.map(option => h(NativeButton, {
+          key: option.optionId,
+          variant: 'primary',
+          size: 'md',
+          disabled: busy,
+          onClick: () => { void answer(option.optionId) },
+        }, label(option))),
+        reject.length === 0
+          ? h(NativeButton, {
             variant: 'outline',
+            size: 'md',
+            kind: 'reject',
             disabled: busy,
-            onClick: () => { void answer(option.optionId) },
-          }, label(option))),
-          ...allow.map(option => h(NativeButton, {
-            key: option.optionId,
-            variant: 'primary',
-            disabled: busy,
-            onClick: () => { void answer(option.optionId) },
-          }, label(option))),
-          reject.length === 0
-            ? h(NativeButton, {
-              variant: 'outline',
-              disabled: busy,
-              onClick: () => { void answer(null) },
-            }, t('composer.cancel'))
-            : null))
+            onClick: () => { void answer(null) },
+          }, t('composer.cancel'))
+          : null))
     }
 
     /** Locale-grouped token count. */
@@ -1600,13 +1746,12 @@ window.__ModuleLoader__.load({
       const [sending, setSending] = React.useState(false)
       const [stopping, setStopping] = React.useState(false)
       const [localError, setLocalError] = React.useState(undefined)
-      const [detaching, setDetaching] = React.useState(false)
       const [showLogs, setShowLogs] = React.useState(false)
       const [menuOpen, setMenuOpen] = React.useState(false)
       const [menuAlign, setMenuAlign] = React.useState('left')
       const textarea = React.useRef(null)
       const agentAnchor = React.useRef(null)
-      useOutsideClose(agentAnchor, menuOpen, () => setMenuOpen(false))
+      const ime = useCompositionGuard()
 
       // The textarea grows with its text; .acp-scroll is the capped scrollport.
       React.useEffect(() => {
@@ -1687,11 +1832,6 @@ window.__ModuleLoader__.load({
           setLocalError(cancelError.message ?? String(cancelError))
         }
       }
-      const detach = async () => {
-        setDetaching(true)
-        setLocalError(undefined)
-        try { await store.detach(sessionId) } catch (detachError) { setLocalError(detachError.message ?? String(detachError)) } finally { setDetaching(false) }
-      }
 
       const insertCommand = (name) => {
         const base = draft
@@ -1748,12 +1888,12 @@ window.__ModuleLoader__.load({
         error !== undefined && error !== null
           ? h('div', { className: 'acp-banner', 'data-tone': 'error' }, String(error))
           : null,
+        Array.isArray(state?.permissions)
+          ? state.permissions.map(permission => h(PermissionPanel, {
+            key: permission.id, permission, t, sessionId, onError: setLocalError,
+          }))
+          : null,
         h('div', { className: 'acp-card' },
-          Array.isArray(state?.permissions)
-            ? state.permissions.map(permission => h(PermissionPanel, {
-              key: permission.id, permission, t, sessionId, onError: setLocalError,
-            }))
-            : null,
           h('div', { className: 'acp-scroll' },
             h('textarea', {
               ref: textarea,
@@ -1765,8 +1905,9 @@ window.__ModuleLoader__.load({
               disabled: attached !== true,
               rows: 1,
               onChange: event => setDraft(event.target.value),
+              ...ime.handlers,
               onKeyDown: (event) => {
-                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent?.isComposing) {
+                if (event.key === 'Enter' && !event.shiftKey && !ime.isActive(event)) {
                   event.preventDefault()
                   if (running) {
                     // ACP has no steering queue: the draft waits for this turn.
@@ -1794,14 +1935,11 @@ window.__ModuleLoader__.load({
                 title: t('composer.agentMenu'),
                 items: [
                   { id: 'logs', label: t('composer.logs') },
-                  { type: 'separator', id: 'sep-agent' },
-                  { id: 'detach', label: t('composer.detach'), danger: true, disabled: detaching || running },
                 ],
                 selectedIds: showLogs ? ['logs'] : [],
                 onSelect: (id) => {
                   setMenuOpen(false)
                   if (id === 'logs') setShowLogs(value => !value)
-                  else if (id === 'detach') void detach()
                 },
                 anchor: h('button', {
                   ref: agentAnchor,
@@ -1904,32 +2042,8 @@ window.__ModuleLoader__.load({
           : diffs.map((diff, index) => h('div', { key: `diff-${index}` },
             h('div', { className: 'acp-tool-meta' }, String(diff.path ?? '')),
             h('pre', { className: 'acp-tool-pre' }, `${diff.oldText ?? ''}\n→\n${diff.newText ?? ''}`))),
-        rawInput !== undefined
-          ? (typeof Primitives.JsonBlock === 'function'
-            ? h(Primitives.JsonBlock, {
-              key: 'json-in',
-              label: 'input',
-              payload: rawInput,
-              defaultOpen: true,
-              truncatedLabel: total => t('tool.truncated', { total }),
-            })
-            : h('div', { key: 'raw-in' },
-              h('div', { className: 'acp-tool-meta' }, 'input'),
-              h('pre', { className: 'acp-tool-pre' }, typeof rawInput === 'string' ? rawInput : JSON.stringify(rawInput, null, 2))))
-          : null,
-        rawOutput !== undefined
-          ? (typeof Primitives.JsonBlock === 'function'
-            ? h(Primitives.JsonBlock, {
-              key: 'json-out',
-              label: 'output',
-              payload: rawOutput,
-              defaultOpen: true,
-              truncatedLabel: total => t('tool.truncated', { total }),
-            })
-            : h('div', { key: 'raw-out' },
-              h('div', { className: 'acp-tool-meta' }, 'output'),
-              h('pre', { className: 'acp-tool-pre' }, typeof rawOutput === 'string' ? rawOutput : JSON.stringify(rawOutput, null, 2))))
-          : null,
+        rawInput !== undefined ? renderJsonValue('input', rawInput, 'json-in', t) : null,
+        rawOutput !== undefined ? renderJsonValue('output', rawOutput, 'json-out', t) : null,
         settled && block?.error !== undefined
           ? h('div', { key: 'err', className: 'acp-fail' },
             `${block.error.name ?? 'error'}${block.error.code === undefined ? '' : ` (${block.error.code})`}`
@@ -2246,8 +2360,7 @@ window.__ModuleLoader__.load({
         locale: NS,
       }, AcpToolView))
 
-      // The official leading seat only mounts while the native row is idle;
-      // the CSS rules in renderSidebarStatus cover native running/done rows.
+      // Mount the ACP leading status dot while the native row is idle.
       ctx.slots.inject('sidebar.session.row.leading', () => ctx.slots.register({
         name: 'sidebar.session.row.leading',
         id: 'acp-running',
