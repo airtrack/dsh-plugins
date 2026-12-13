@@ -2110,6 +2110,23 @@ html[data-theme="light"] .inline-code { color: #334155; background: #f1f5f9; }
   .theme-toggle-label { display: none; }
 }
 
+/* Service headers (AutoProxy / Gatewaysocks / STunnel) must wrap before their
+   flexible title column collapses. The instance switch is `flex-wrap: wrap`,
+   but its max-content width is every button in one row, so with several
+   instances it can exceed the whole header; `.svc-title-wrap`'s `flex: 1`
+   (basis 0) then leaves the title whatever remains — often zero, painting the
+   meta chips one word per line under the instance switch. Give the title a
+   readable floor above 800px and let the actions take their own wrapped row
+   instead of stealing the title's width. */
+@media (min-width: 801px) {
+  .svc-header {
+    flex-wrap: wrap;
+    row-gap: 14px;
+  }
+  .svc-title-wrap { min-width: 360px; }
+  .svc-actions { min-width: 0; margin-inline-start: auto; }
+}
+
 @media (max-width: 800px) {
   .theme-toggle-label { display: none; }
   .topbar-actions .theme-toggle { width: 36px; padding: 0; }
