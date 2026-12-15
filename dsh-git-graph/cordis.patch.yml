@@ -1,0 +1,8 @@
+- insert:
+    - id: git-graph
+      name: '@local/dsh-git-graph'
+      config:
+        # Initial commits fetched per page; users can load more incrementally.
+        defaultLimit: 200
+        # Maximum time allowed for a single git subprocess (milliseconds).
+        commandTimeoutMs: 30000

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Git Graph",
+    "description": "Adds a VS Code Git Graph-style tab to every DSH session: inspect commit history, branch & merge DAG, refs, tags, stashes, uncommitted changes, commit comparisons, unified/side-by-side diffs, and run Git actions directly on the session working directory."
+  }
+}
