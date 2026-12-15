@@ -244,6 +244,10 @@ export function computeGraphLayout(commits, options = {}) {
     const rowWidthCols = Math.max(nodeCol + 1, inLanesCount, outLanes.length)
     if (rowWidthCols > maxCols) maxCols = rowWidthCols
 
+    const outgoingRails = outLanes
+      .map((lane, col) => (lane ? { col, colorIndex: lane.colorIndex, dashed: lane.dashed === true } : null))
+      .filter(Boolean)
+
     rows.push({
       hash: commit.hash,
       col: nodeCol,
@@ -255,6 +259,7 @@ export function computeGraphLayout(commits, options = {}) {
       passThrough,
       topEdges,
       bottomEdges,
+      outgoingRails,
       inLanesCount,
       outLanesCount: outLanes.length,
     })

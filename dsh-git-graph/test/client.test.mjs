@@ -158,13 +158,15 @@ describe('Client Git Graph plugin', () => {
     assert.ok(env.localeRegistrations[0].dicts.en['tab.title'])
     assert.ok(env.localeRegistrations[0].dicts.zh['tab.title'])
 
-    // Slots
-    const byName = new Map(env.registrations.map(r => [r.options.name, r.options]))
-    assert.equal(byName.get('sidebar.right.pane.tab').key, '@local/dsh-git-graph')
-    assert.equal(byName.get('sidebar.right.pane.tab.title').key, '@local/dsh-git-graph')
-    assert.equal(byName.get('conversation.session.header.utilities').id, 'git-graph')
+    // Slots (main Git Graph tab + independent Diff tab + session header button)
+    const paneTabs = env.registrations.filter(r => r.options.name === 'sidebar.right.pane.tab').map(r => r.options.key)
+    const paneTitles = env.registrations.filter(r => r.options.name === 'sidebar.right.pane.tab.title').map(r => r.options.key)
+    assert.deepEqual(paneTabs, ['@local/dsh-git-graph', '@local/dsh-git-graph/diff'])
+    assert.deepEqual(paneTitles, ['@local/dsh-git-graph', '@local/dsh-git-graph/diff'])
+    const headerSlot = env.registrations.find(r => r.options.name === 'conversation.session.header.utilities')
+    assert.equal(headerSlot.options.id, 'git-graph')
 
-    // Deferred sidebarRightTabs registration
+    // Deferred sidebarRightTabs registration (Graph tab + Diff tab)
     assert.equal(env.injectRequests.length, 1)
     assert.deepEqual(env.injectRequests[0].deps, ['sidebarRightTabs'])
     assert.equal(env.injectRequests[0].invoked, false)
@@ -174,11 +176,25 @@ describe('Client Git Graph plugin', () => {
       register(def) { registeredTabs.push(def); return () => {} },
     }
     env.injectRequests[0].callback({ ...env.ctx, sidebarRightTabs: env.services.sidebarRightTabs })
-    assert.equal(registeredTabs.length, 1)
+    assert.equal(registeredTabs.length, 2)
     assert.equal(registeredTabs[0].id, '@local/dsh-git-graph')
     assert.equal(registeredTabs[0].kind, 'git-graph')
+    assert.equal(registeredTabs[0].keepMounted, true)
     assert.equal(registeredTabs[0].guide.length, 1)
     assert.equal(registeredTabs[0].guide[0].id, 'git-graph')
+
+    const diffDef = registeredTabs[1]
+    assert.equal(diffDef.id, '@local/dsh-git-graph/diff')
+    assert.equal(diffDef.kind, 'git-graph-diff')
+    assert.equal(diffDef.keepMounted, true)
+    assert.deepEqual(diffDef.patterns, ['dsh-resource://git-graph-diff/**'])
+    const validCommitAddr = 'dsh-resource://git-graph-diff/v1/commit/aaaa1111bbbb/commit/%2Fmock%2Frepo/src%2Fapp.js/none'
+    const validWorkingAddr = 'dsh-resource://git-graph-diff/v1/working/staged/worktree/%2Fmock%2Frepo/staged.js/none'
+    assert.equal(diffDef.canOpen(validCommitAddr), true)
+    assert.equal(diffDef.canOpen(validWorkingAddr), true)
+    assert.equal(diffDef.canOpen('dsh-resource://git-graph-diff/v1/bad'), false)
+    assert.equal(diffDef.title(validCommitAddr), 'app.js (aaaa111)')
+    assert.equal(diffDef.title(validWorkingAddr), 'staged.js (diff.badge.staged)')
 
     // Every effect has a cleanup function
     for (const effect of env.effects) {
@@ -281,46 +297,62 @@ describe('Client Git Graph plugin', () => {
     for (const effect of env.effects) effect.dispose()
   })
 
-  it('executes full interactive render pass (graph rows, SVG cells, ref pills, uncommitted row, commit details, unified & split diffs)', async () => {
-    // Stateful mini-React runner for a single root component so async effects update state
+  it('executes full interactive render pass (graph rows, details without embedded diff, clicking file opens independent Side-by-Side Diff tab)', async () => {
+    // Stateful mini-React runner with per-instance hook arrays & proper deps memoization
     let hookStates = []
     let hookIndex = 0
     let pendingEffects = []
     let currentEl = null
+
+    const depsChanged = (prevDeps, nextDeps) => (
+      !prevDeps || !nextDeps || prevDeps.length !== nextDeps.length || nextDeps.some((d, i) => d !== prevDeps[i])
+    )
 
     const statefulReact = {
       Component: ComponentShim,
       Fragment: FragmentShim,
       createElement: ReactShim.createElement,
       useState(initial) {
+        const states = hookStates
         const idx = hookIndex++
-        if (!(idx in hookStates)) {
-          hookStates[idx] = typeof initial === 'function' ? initial() : initial
+        if (!(idx in states)) {
+          states[idx] = typeof initial === 'function' ? initial() : initial
         }
         const setState = (next) => {
-          hookStates[idx] = typeof next === 'function' ? next(hookStates[idx]) : next
+          states[idx] = typeof next === 'function' ? next(states[idx]) : next
         }
-        return [hookStates[idx], setState]
+        return [states[idx], setState]
       },
-      useMemo(factory) {
+      useMemo(factory, deps) {
+        const states = hookStates
         const idx = hookIndex++
-        hookStates[idx] = factory()
-        return hookStates[idx]
+        const prev = states[idx]
+        if (!prev || depsChanged(prev.deps, deps)) {
+          states[idx] = { deps, value: factory() }
+        }
+        return states[idx].value
       },
-      useCallback(fn) {
-        return fn
+      useCallback(fn, deps) {
+        const states = hookStates
+        const idx = hookIndex++
+        const prev = states[idx]
+        if (!prev || depsChanged(prev.deps, deps)) {
+          states[idx] = { deps, value: fn }
+        }
+        return states[idx].value
       },
       useRef(initial) {
+        const states = hookStates
         const idx = hookIndex++
-        if (!(idx in hookStates)) hookStates[idx] = { current: initial }
-        return hookStates[idx]
+        if (!(idx in states)) states[idx] = { current: initial }
+        return states[idx]
       },
       useEffect(fn, deps) {
+        const states = hookStates
         const idx = hookIndex++
-        const prev = hookStates[idx]
-        const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, i) => d !== prev.deps[i])
-        if (changed) {
-          hookStates[idx] = { deps }
+        const prev = states[idx]
+        if (!prev || depsChanged(prev.deps, deps)) {
+          states[idx] = { deps }
           pendingEffects.push(fn)
         }
       },
@@ -405,18 +437,21 @@ describe('Client Git Graph plugin', () => {
       order: 'date',
     }
 
+    const fetchLog = []
     const prevFetch = globalThis.fetch
     globalThis.fetch = async (_url, init) => {
       const req = JSON.parse(init.body)
+      fetchLog.push(req)
       let value
       if (req.op === 'discover') {
         value = { sessionCwd: '/mock/repo', primaryRepo: '/mock/repo', repos: [{ path: '/mock/repo', name: 'repo', relative: '.', isPrimary: true }] }
       } else if (req.op === 'graph') {
         value = mockGraph
       } else if (req.op === 'commitDetails') {
+        const match = mockGraph.commits.find(c => c.hash === req.hash) ?? mockGraph.commits[0]
         value = {
-          ...mockGraph.commits[0],
-          body: 'Detailed commit body',
+          ...match,
+          body: `Detailed body for ${match.shortHash}`,
           files: [{ path: 'src/app.js', status: 'M', insertions: 2, deletions: 1, binary: false }],
           stats: { filesChanged: 1, insertions: 2, deletions: 1 },
         }
@@ -426,6 +461,7 @@ describe('Client Git Graph plugin', () => {
           oldPath: null,
           binary: false,
           truncated: false,
+          fullContext: req.contextLines === 'all',
           hunks: [{
             header: '@@ -1,2 +1,3 @@',
             oldStart: 1,
@@ -453,67 +489,80 @@ describe('Client Git Graph plugin', () => {
       })
       const env = fakeCtx()
       statefulPlugin.apply(env.ctx)
-      const bodyComp = env.registrations.find(r => r.options.name === 'sidebar.right.pane.tab').component
+      const bodyComp = env.registrations.find(r => r.options.name === 'sidebar.right.pane.tab' && r.options.key === '@local/dsh-git-graph').component
+      const diffBodyComp = env.registrations.find(r => r.options.name === 'sidebar.right.pane.tab' && r.options.key === '@local/dsh-git-graph/diff').component
+      const diffTitleComp = env.registrations.find(r => r.options.name === 'sidebar.right.pane.tab.title' && r.options.key === '@local/dsh-git-graph/diff').component
 
-      // Render helper that recursively expands function components cleanly
-      const renderTree = (props) => {
-        hookIndex = 0
-        pendingEffects = []
-        const root = bodyComp(props)
-        // Walk and render root workspace + children (using stateless ReactShim for leaf components)
-        const expand = (el) => {
-          if (!el || typeof el !== 'object') return el
-          if (Array.isArray(el)) return el.map(expand)
-          if (typeof el.type === 'function') {
-            if (el.type.prototype && typeof el.type.prototype.render === 'function') {
-              const inst = new el.type(el.props)
-              return expand(inst.render())
+      // Render helper that gives each mounted root tab its own isolated hook state array
+      const makeRenderer = (RootComp, rootNames) => {
+        const instanceStates = []
+        return (props) => {
+          hookStates = instanceStates
+          hookIndex = 0
+          pendingEffects = []
+          const root = RootComp(props)
+          // Walk and render root workspace + children (isolated hooks for leaf components)
+          const expand = (el) => {
+            if (!el || typeof el !== 'object') return el
+            if (Array.isArray(el)) return el.map(expand)
+            if (typeof el.type === 'function') {
+              if (el.type.prototype && typeof el.type.prototype.render === 'function') {
+                const inst = new el.type(el.props)
+                return expand(inst.render())
+              }
+              const savedIdx = hookIndex
+              const isRoot = rootNames.has(el.type.name)
+              if (!isRoot) {
+                const prevStates = hookStates
+                const prevPending = pendingEffects
+                hookStates = []
+                hookIndex = 0
+                pendingEffects = []
+                const out = expand(el.type(el.props))
+                hookStates = prevStates
+                hookIndex = savedIdx
+                pendingEffects = prevPending
+                return out
+              }
+              return expand(el.type(el.props))
             }
-            // Only the root GitGraphWorkspace uses persistent hook slots; nested stateless renders don't collide
-            const savedIdx = hookIndex
-            const isRoot = el.type.name === 'GitGraphWorkspace' || el.type.name === 'GitGraphTabBody'
-            if (!isRoot) {
-              // Give subcomponents their own fresh isolated hook pass
-              const prevStates = hookStates
-              const prevPending = pendingEffects
-              hookStates = []
-              hookIndex = 0
-              pendingEffects = []
-              const out = expand(el.type(el.props))
-              hookStates = prevStates
-              hookIndex = savedIdx
-              pendingEffects = prevPending
-              return out
+            if (el.props && el.props.children !== undefined) {
+              return { ...el, props: { ...el.props, children: expand(el.props.children) } }
             }
-            return expand(el.type(el.props))
+            return el
           }
-          if (el.props && el.props.children !== undefined) {
-            return { ...el, props: { ...el.props, children: expand(el.props.children) } }
-          }
-          return el
+          currentEl = expand(root)
+          const effectsToRun = [...pendingEffects]
+          pendingEffects = []
+          for (const fn of effectsToRun) fn()
+          return currentEl
         }
-        currentEl = expand(root)
-        const effectsToRun = [...pendingEffects]
-        pendingEffects = []
-        for (const fn of effectsToRun) fn()
-        return currentEl
       }
 
+      const renderGraphTree = makeRenderer(bodyComp, new Set(['GitGraphWorkspace', 'GitGraphTabBody']))
+      const openedResources = []
       const props = {
         t: translate,
         sessionId: 's1',
         useSessions: sel => sel({ byId: { s1: { cwd: '/mock/repo' } }, projectionsBySession: {} }),
-        useTabInfo: () => ({ tab: { actions: { bindCommands: () => () => {}, openResource: () => {} } } }),
+        useTabInfo: () => ({
+          tab: {
+            actions: {
+              bindCommands: () => () => {},
+              openResource: (addr) => { openedResources.push(addr) },
+            },
+          },
+        }),
       }
 
       // Pass 1: mount -> triggers discover
-      renderTree(props)
+      renderGraphTree(props)
       await new Promise(r => setTimeout(r, 15))
       // Pass 2: activeRepo set -> triggers graph load
-      renderTree(props)
+      renderGraphTree(props)
       await new Promise(r => setTimeout(r, 15))
       // Pass 3: graph loaded -> renders Uncommitted row + 3 commits + combined ref pills + SVG cells!
-      const loaded = renderTree(props)
+      const loaded = renderGraphTree(props)
 
       const rows = byClass(loaded, 'gg_row')
       assert.equal(rows.length, 4, '1 uncommitted row + 3 commits')
@@ -522,27 +571,344 @@ describe('Client Git Graph plugin', () => {
       assert.ok(byClass(loaded, 'gg_ref_remote_tail').length === 1, 'combined local+remote pill rendered')
       assert.ok(byClass(loaded, 'gg_ref_tag').length === 1, 'tag pill rendered')
 
-      // Click commit row 1 (Merge commit) -> opens Commit Details + loads diff
+      // Click commit row 1 (Merge commit) -> expands inline directly below row 1 with continuous SVG rails!
       rows[1].props.onClick({ metaKey: false, ctrlKey: false, shiftKey: false })
       await new Promise(r => setTimeout(r, 15))
-      const withDetails = renderTree(props)
-      assert.equal(byClass(withDetails, 'gg_detail').length, 1, 'details drawer rendered')
-      assert.equal(byClass(withDetails, 'gg_diff_table').length, 1, 'diff table rendered')
-      assert.equal(byClass(withDetails, 'gg_diff_inline').length, 2, 'inline character diff highlights rendered for old and new lines')
+      const withDetails = renderGraphTree(props)
+      const inlinePanels1 = byClass(withDetails, 'gg_inline_row')
+      assert.equal(inlinePanels1.length, 1, 'exactly one inline expanded panel rendered')
+      assert.equal(inlinePanels1[0].props['data-expanded-hash'], mockGraph.commits[0].hash)
+      assert.equal(byClass(withDetails, 'gg_svg_cont').length, 1, 'continuous SVG graph rails rendered alongside expanded panel')
+      assert.equal(byClass(withDetails, 'gg_detail').length, 1, 'details card rendered inline')
+      assert.equal(byClass(withDetails, 'gg_commit_body')[0].props.children, 'Merge feat into main\n\nDetailed body for aaaa111')
+      assert.equal(byClass(withDetails, 'gg_diff_table').length, 0, 'no embedded diff table inside inline details')
+      const commitFiles = byClass(withDetails, 'gg_ffile')
+      assert.equal(commitFiles.length, 1, 'changed file row rendered in commit details')
 
-      // Switch to Side-by-Side (split) diff mode
-      const splitBtn = byClass(withDetails, 'gg_seg_btn').find(b => b.props.children === 'diff.split')
-      assert.ok(splitBtn, 'split diff toggle button present')
-      splitBtn.props.onClick()
-      const withSplitDiff = renderTree(props)
-      assert.equal(byClass(withSplitDiff, 'gg_diff_split').length, 1, 'side-by-side split diff table rendered')
-      assert.equal(byClass(withSplitDiff, 'gg_diff_inline').length, 2, 'inline highlights rendered in split mode too')
+      // Click the changed file -> opens an independent git-graph-diff tab via openResource!
+      commitFiles[0].props.onClick()
+      assert.equal(openedResources.length, 1)
+      const openedCommitDiffAddr = openedResources[0]
+      assert.ok(openedCommitDiffAddr.startsWith('dsh-resource://git-graph-diff/v1/commit/aaaa1111bbbb2222cccc3333dddd4444eeee5555/commit/'))
+      assert.ok(openedCommitDiffAddr.includes('src%2Fapp.js'))
 
-      // Click Uncommitted Changes row (row 0) -> opens Working Tree view with commit box
-      rows[0].props.onClick({ metaKey: false, ctrlKey: false, shiftKey: false })
+      // Simulate switching back to Git Graph after unmount/remount: restores opened commit without refetching!
+      const fetchesBeforeGraphRemount = fetchLog.length
+      const renderGraphRemounted = makeRenderer(bodyComp, new Set(['GitGraphWorkspace', 'GitGraphTabBody']))
+      const remountedGraph = renderGraphRemounted(props)
       await new Promise(r => setTimeout(r, 15))
-      const withWt = renderTree(props)
-      assert.equal(byClass(withWt, 'gg_wt_commit').length, 1, 'working tree commit box rendered')
+      assert.equal(fetchLog.length, fetchesBeforeGraphRemount, 'remounting Git Graph uses cache and does NOT re-fetch')
+      assert.equal(byClass(remountedGraph, 'gg_inline_row').length, 1, 'previously expanded inline commit stays open')
+      assert.equal(byClass(remountedGraph, 'gg_commit_body')[0].props.children, 'Merge feat into main\n\nDetailed body for aaaa111')
+      assert.equal(byClass(remountedGraph, 'gg_ffile').length, 1, 'changed files list stays open for inspecting more files')
+
+      // Click another commit (row 2) -> closes row 1 and expands row 2 (only one expanded at a time!)
+      byClass(withDetails, 'gg_row')[2].props.onClick({ metaKey: false, ctrlKey: false, shiftKey: false })
+      await new Promise(r => setTimeout(r, 15))
+      const withCommit2 = renderGraphTree(props)
+      const inlinePanels2 = byClass(withCommit2, 'gg_inline_row')
+      assert.equal(inlinePanels2.length, 1, 'still only one commit expanded at a time')
+      assert.equal(inlinePanels2[0].props['data-expanded-hash'], mockGraph.commits[1].hash)
+      assert.equal(byClass(withCommit2, 'gg_commit_body')[0].props.children, 'Feature commit\n\nDetailed body for cccc333')
+
+      // Click the same commit (row 2) again -> collapses it!
+      byClass(withCommit2, 'gg_row')[2].props.onClick({ metaKey: false, ctrlKey: false, shiftKey: false })
+      const afterCollapse = renderGraphTree(props)
+      assert.equal(byClass(afterCollapse, 'gg_inline_row').length, 0, 'clicking expanded commit again collapses it')
+
+      // Click Uncommitted Changes row (row 0) -> expands Working Tree view inline below row 0
+      byClass(afterCollapse, 'gg_row')[0].props.onClick({ metaKey: false, ctrlKey: false, shiftKey: false })
+      await new Promise(r => setTimeout(r, 15))
+      const withWt = renderGraphTree(props)
+      assert.equal(byClass(withWt, 'gg_inline_row').length, 1)
+      assert.equal(byClass(withWt, 'gg_inline_row')[0].props['data-expanded-hash'], '__UNCOMMITTED__')
+      assert.equal(byClass(withWt, 'gg_wt_commit').length, 1, 'working tree commit box rendered inline')
+      assert.equal(byClass(withWt, 'gg_diff_table').length, 0, 'no embedded diff table in working tree panel')
+      const wtFiles = byClass(withWt, 'gg_ffile')
+      assert.equal(wtFiles.length, 3, 'staged + unstaged + untracked files listed')
+      wtFiles[0].props.onClick()
+      assert.equal(openedResources.length, 2)
+      assert.ok(openedResources[1].startsWith('dsh-resource://git-graph-diff/v1/working/staged/worktree/'))
+
+      // Click Uncommitted Changes row again -> collapses it!
+      byClass(withWt, 'gg_row')[0].props.onClick({ metaKey: false, ctrlKey: false, shiftKey: false })
+      const wtCollapsed = renderGraphTree(props)
+      assert.equal(byClass(wtCollapsed, 'gg_inline_row').length, 0, 'clicking Uncommitted Changes row again collapses it')
+
+      // Now mount the independent Diff tab with the opened commit diff address!
+      const renderDiffTree = makeRenderer(diffBodyComp, new Set(['GitGraphDiffWorkspace', 'GitGraphDiffTabBody']))
+      const diffProps = {
+        t: translate,
+        sessionId: 's1',
+        useSessions: sel => sel({ byId: { s1: { cwd: '/mock/repo' } }, projectionsBySession: {} }),
+        useTabInfo: () => ({
+          tab: {
+            contentId: openedCommitDiffAddr,
+            navigation: { address: openedCommitDiffAddr, revision: 1 },
+            actions: {
+              bindCommands: () => () => {},
+              openResource: (addr) => { openedResources.push(addr) },
+            },
+          },
+        }),
+      }
+
+      // Mount diff tab -> fetches fileDiff
+      renderDiffTree(diffProps)
+      await new Promise(r => setTimeout(r, 15))
+      const diffPage = renderDiffTree(diffProps)
+
+      // Defaults to Side-by-Side (split) diff mode!
+      assert.equal(byClass(diffPage, 'gg_diff_split').length, 1, 'defaults to side-by-side split diff table')
+      assert.equal(byClass(diffPage, 'gg_diff_side_th').length, 2, 'renders original and modified sticky headers')
+      assert.ok(byClass(diffPage, 'gg_d_mid').length > 0, 'renders center divider between left and right panes')
+      assert.equal(byClass(diffPage, 'gg_diff_inline').length, 2, 'inline character diff highlights rendered in split mode')
+
+      // Simulate remounting the Diff tab -> uses in-memory cache and does NOT re-fetch!
+      const fetchesBeforeDiffRemount = fetchLog.length
+      const renderDiffRemounted = makeRenderer(diffBodyComp, new Set(['GitGraphDiffWorkspace', 'GitGraphDiffTabBody']))
+      const remountedDiff = renderDiffRemounted(diffProps)
+      await new Promise(r => setTimeout(r, 15))
+      assert.equal(fetchLog.length, fetchesBeforeDiffRemount, 'remounting Diff tab hits cache and does NOT re-fetch')
+      assert.equal(byClass(remountedDiff, 'gg_diff_split').length, 1, 'cached side-by-side diff renders immediately')
+
+      // Switch context dropdown to Full file ('all') -> sends contextLines: 'all', then switching back to 3 hits cache!
+      const ctxSelect = byClass(diffPage, 'gg_select_sm')[0]
+      assert.ok(ctxSelect, 'context selector rendered')
+      const optValues = ctxSelect.props.children.map(o => o.props.value)
+      assert.deepEqual(optValues, ['3', '10', '25', 'all'])
+      ctxSelect.props.onChange({ target: { value: 'all' } })
+      renderDiffTree(diffProps)
+      await new Promise(r => setTimeout(r, 15))
+      renderDiffTree(diffProps)
+      assert.equal(fetchLog[fetchLog.length - 1].op, 'fileDiff')
+      assert.equal(fetchLog[fetchLog.length - 1].contextLines, 'all')
+
+      const fetchesAfterAll = fetchLog.length
+      ctxSelect.props.onChange({ target: { value: '3' } })
+      renderDiffTree(diffProps)
+      await new Promise(r => setTimeout(r, 15))
+      assert.equal(fetchLog.length, fetchesAfterAll, 'switching context back to 3 hits diff cache with zero fetch')
+
+      // Explicit manual Refresh button forces a fresh fileDiff request
+      const refreshBtn = byClass(diffPage, 'gg_iconbtn').find(b => b.props.title === 'common.refresh')
+      assert.ok(refreshBtn, 'manual refresh button present on diff page')
+      refreshBtn.props.onClick()
+      await new Promise(r => setTimeout(r, 15))
+      assert.equal(fetchLog.length, fetchesAfterAll + 1, 'manual Refresh button forces fresh fetch')
+
+      // Toggle to Unified diff mode
+      const unifiedBtn = byClass(diffPage, 'gg_seg_btn').find(b => b.props.children === 'diff.unified')
+      assert.ok(unifiedBtn, 'unified diff toggle button present')
+      unifiedBtn.props.onClick()
+      const unifiedPage = renderDiffTree(diffProps)
+      assert.equal(byClass(unifiedPage, 'gg_diff_unified').length, 1, 'toggles cleanly to unified diff table')
+      assert.equal(byClass(unifiedPage, 'gg_diff_inline').length, 2, 'inline highlights rendered in unified mode too')
+
+      // Reset preference back to default split
+      const splitBtn = byClass(unifiedPage, 'gg_seg_btn').find(b => b.props.children === 'diff.split')
+      splitBtn.props.onClick()
+
+      // Verify independent Diff tab title component
+      const diffTitleEl = diffTitleComp({
+        t: translate,
+        useTabInfo: diffProps.useTabInfo,
+      })
+      assert.equal(byClass(diffTitleEl, 'gg_tab_title_text')[0].props.children, 'app.js')
+      assert.equal(byClass(diffTitleEl, 'gg_tab_branch')[0].props.children, 'aaaa111')
+
+      for (const effect of env.effects) effect.dispose()
+    } finally {
+      globalThis.fetch = prevFetch
+    }
+  })
+
+  it('reuses DSH ui-primitives Shiki syntax highlighter and overlays inline character diff highlights cleanly', async () => {
+    let hookStates = []
+    let hookIndex = 0
+    let pendingEffects = []
+    const depsChanged = (a, b) => !a || !b || a.length !== b.length || b.some((d, i) => d !== a[i])
+
+    const statefulReact = {
+      Component: ComponentShim,
+      Fragment: FragmentShim,
+      createElement: ReactShim.createElement,
+      useState(initial) {
+        const states = hookStates
+        const idx = hookIndex++
+        if (!(idx in states)) states[idx] = typeof initial === 'function' ? initial() : initial
+        return [states[idx], next => { states[idx] = typeof next === 'function' ? next(states[idx]) : next }]
+      },
+      useMemo(factory, deps) {
+        const states = hookStates
+        const idx = hookIndex++
+        const prev = states[idx]
+        if (!prev || depsChanged(prev.deps, deps)) states[idx] = { deps, value: factory() }
+        return states[idx].value
+      },
+      useCallback(fn, deps) {
+        const states = hookStates
+        const idx = hookIndex++
+        const prev = states[idx]
+        if (!prev || depsChanged(prev.deps, deps)) states[idx] = { deps, value: fn }
+        return states[idx].value
+      },
+      useRef(initial) {
+        const states = hookStates
+        const idx = hookIndex++
+        if (!(idx in states)) states[idx] = { current: initial }
+        return states[idx]
+      },
+      useEffect(fn, deps) {
+        const states = hookStates
+        const idx = hookIndex++
+        const prev = states[idx]
+        if (!prev || depsChanged(prev.deps, deps)) {
+          states[idx] = { deps }
+          pendingEffects.push(fn)
+        }
+      },
+      useSyncExternalStore(_sub, getSnap) {
+        return getSnap()
+      },
+    }
+
+    const requestedLangs = []
+    const mockPrimitives = {
+      languageForPath(p) {
+        if (p.endsWith('.ts') || p.endsWith('.js')) return 'typescript'
+        return undefined
+      },
+      useCodeHighlighter(lang) {
+        requestedLangs.push(lang)
+        if (!lang) return () => undefined
+        return (code) => code.split('\n').map((line) => {
+          // Simple deterministic Shiki-shaped token spans matching DSH `--shiki-*` vars
+          const m = /^(const|export)(\s+.*)$/.exec(line)
+          if (m) {
+            return [
+              { text: m[1], style: { color: 'var(--shiki-token-keyword)' } },
+              { text: m[2], style: { color: 'var(--shiki-foreground)' } },
+            ]
+          }
+          return [{ text: line, style: { color: 'var(--shiki-foreground)' } }]
+        })
+      },
+    }
+
+    const prevFetch = globalThis.fetch
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          ok: true,
+          value: {
+            filePath: 'src/index.ts',
+            oldPath: null,
+            binary: false,
+            truncated: false,
+            hunks: [{
+              header: '@@ -1,2 +1,2 @@',
+              oldStart: 1,
+              oldCount: 2,
+              newStart: 1,
+              newCount: 2,
+              lines: [
+                { type: 'context', oldNum: 1, newNum: 1, text: 'const alpha = 1' },
+                { type: 'del', oldNum: 2, newNum: null, text: 'const beta = 2' },
+                { type: 'add', oldNum: null, newNum: 2, text: 'const beta = 9' },
+              ],
+            }],
+          },
+        }
+      },
+    })
+
+    try {
+      const hiPlugin = captured.factory((spec) => {
+        if (spec === 'react') return statefulReact
+        if (spec === '@deepseek-ai/dsh-client-ui-primitives') return mockPrimitives
+        throw new Error(`Unexpected require(${spec})`)
+      })
+      const env = fakeCtx()
+      hiPlugin.apply(env.ctx)
+      const diffBodyComp = env.registrations.find(r => r.options.name === 'sidebar.right.pane.tab' && r.options.key === '@local/dsh-git-graph/diff').component
+
+      const instanceStates = []
+      const render = (props) => {
+        hookStates = instanceStates
+        hookIndex = 0
+        pendingEffects = []
+        const root = diffBodyComp(props)
+        const expand = (el) => {
+          if (!el || typeof el !== 'object') return el
+          if (Array.isArray(el)) return el.map(expand)
+          if (typeof el.type === 'function') {
+            if (el.type.prototype?.render) return expand(new el.type(el.props).render())
+            const isRoot = el.type.name === 'GitGraphDiffWorkspace' || el.type.name === 'GitGraphDiffTabBody'
+            if (!isRoot) {
+              const prevS = hookStates; const prevI = hookIndex; const prevP = pendingEffects
+              hookStates = []; hookIndex = 0; pendingEffects = []
+              const out = expand(el.type(el.props))
+              hookStates = prevS; hookIndex = prevI; pendingEffects = prevP
+              return out
+            }
+            return expand(el.type(el.props))
+          }
+          return el.props?.children !== undefined ? { ...el, props: { ...el.props, children: expand(el.props.children) } } : el
+        }
+        const tree = expand(root)
+        const todo = [...pendingEffects]
+        pendingEffects = []
+        for (const fn of todo) fn()
+        return tree
+      }
+
+      const addr = 'dsh-resource://git-graph-diff/v1/commit/aaaa1111/commit/%2Fmock%2Frepo/src%2Findex.ts/none'
+      const diffProps = {
+        t: translate,
+        sessionId: 's1',
+        useSessions: sel => sel({ byId: { s1: { cwd: '/mock/repo' } }, projectionsBySession: {} }),
+        useTabInfo: () => ({
+          tab: {
+            contentId: addr,
+            navigation: { address: addr, revision: 1 },
+            actions: { bindCommands: () => () => {}, openResource: () => {} },
+          },
+        }),
+      }
+
+      render(diffProps)
+      await new Promise(r => setTimeout(r, 15))
+      const splitTree = render(diffProps)
+
+      assert.ok(requestedLangs.includes('typescript'), 'resolved language via DSH languageForPath')
+      const codeSpans = byClass(splitTree, 'gg_diff_code_span')
+      assert.equal(codeSpans.length, 4, '2 context cells + 1 deleted cell + 1 added cell all syntax-highlighted')
+
+      // Collect colored token spans and inline-highlighted spans
+      const keywordSpans = []
+      walk(splitTree, el => {
+        if (el.type === 'span' && el.props?.style?.color === 'var(--shiki-token-keyword)') {
+          keywordSpans.push(el)
+        }
+      })
+      assert.equal(keywordSpans.length, 4, 'Shiki keyword color token preserved across all 4 code cells')
+
+      const inlineSpans = byClass(splitTree, 'gg_diff_inline')
+      assert.equal(inlineSpans.length, 2, 'inline character diff spans rendered on old (2) and new (9)')
+      assert.equal(inlineSpans[0].props.children, '2')
+      assert.equal(inlineSpans[0].props.style?.color, 'var(--shiki-foreground)', 'inline diff span also preserves Shiki token color')
+      assert.equal(inlineSpans[1].props.children, '9')
+
+      // Switch to Unified mode and confirm syntax + inline highlights both stay intact
+      const unifiedBtn = byClass(splitTree, 'gg_seg_btn').find(b => b.props.children === 'diff.unified')
+      unifiedBtn.props.onClick()
+      const unifiedTree = render(diffProps)
+      assert.equal(byClass(unifiedTree, 'gg_diff_unified').length, 1)
+      assert.equal(byClass(unifiedTree, 'gg_diff_code_span').length, 3, 'context + del + add highlighted in unified mode')
+      assert.equal(byClass(unifiedTree, 'gg_diff_inline').length, 2, 'inline character highlights preserved in unified mode')
 
       for (const effect of env.effects) effect.dispose()
     } finally {

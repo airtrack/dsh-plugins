@@ -240,11 +240,32 @@ describe('Host Git Graph API', () => {
     assert.equal(st1.unstaged.length, 1)
     assert.equal(st1.untracked.length, 1)
 
-    // Working tree diffs (unstaged + untracked)
+    // Working tree diffs (unstaged + untracked + full-file context 'all')
     const unstagedDiff = await dispatch({ op: 'fileDiff', cwd: repoDir, working: 'unstaged', filePath: 'README.md' })
     assert.ok(unstagedDiff.hunks[0].lines.some(l => l.type === 'add' && l.text === 'Working edit'))
     const untrackedDiff = await dispatch({ op: 'fileDiff', cwd: repoDir, working: 'untracked', filePath: 'new-untracked.txt' })
     assert.equal(untrackedDiff.hunks[0].lines.length, 2)
+
+    // Full-file context ('all') returns all lines of a multi-line file in a single hunk
+    const thirtyLines = Array.from({ length: 30 }, (_, i) => `line-${i + 1}`)
+    await fsp.writeFile(path.join(repoDir, 'long.txt'), `${thirtyLines.join('\n')}\n`)
+    await dispatch({ op: 'stage', cwd: repoDir, filePath: 'long.txt' })
+    await dispatch({ op: 'commit', cwd: repoDir, message: 'Add 30-line file' })
+    const editedThirty = [...thirtyLines]
+    editedThirty[14] = 'line-15-changed'
+    await fsp.writeFile(path.join(repoDir, 'long.txt'), `${editedThirty.join('\n')}\n`)
+    const partialDiff = await dispatch({ op: 'fileDiff', cwd: repoDir, working: 'unstaged', filePath: 'long.txt', contextLines: 3 })
+    assert.equal(partialDiff.fullContext, false)
+    assert.ok(partialDiff.hunks[0].lines.length < 15, 'default context=3 returns only surrounding lines')
+    const fullContextDiff = await dispatch({ op: 'fileDiff', cwd: repoDir, working: 'unstaged', filePath: 'long.txt', contextLines: 'all' })
+    assert.equal(fullContextDiff.fullContext, true)
+    assert.equal(fullContextDiff.hunks.length, 1)
+    assert.equal(fullContextDiff.hunks[0].oldStart, 1)
+    assert.equal(fullContextDiff.hunks[0].oldCount, 30)
+    assert.equal(fullContextDiff.hunks[0].newStart, 1)
+    assert.equal(fullContextDiff.hunks[0].newCount, 30)
+    assert.equal(fullContextDiff.hunks[0].lines.length, 31, '29 context + 1 del + 1 add')
+    await dispatch({ op: 'discard', cwd: repoDir, filePath: 'long.txt', untracked: false })
 
     // Stage -> inspect staged diff -> unstage -> discard untracked
     await dispatch({ op: 'stage', cwd: repoDir, filePath: 'README.md' })

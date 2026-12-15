@@ -23,6 +23,8 @@ const RECORD_SEP = '\x1e'
 const FIELD_SEP = '\x1f'
 const DEFAULT_MAX_DIFF_BYTES = 256 * 1024
 const FULL_MAX_DIFF_BYTES = 2 * 1024 * 1024
+const FULL_CONTEXT_MAX_DIFF_BYTES = 8 * 1024 * 1024
+const FULL_CONTEXT_LINES = 999_999
 
 /**
  * Detect whether a multi-step Git operation (merge, rebase, cherry-pick, etc.)
@@ -844,13 +846,16 @@ export async function getFileDiff(repoPath, options = {}) {
   const oldPath = typeof options.oldPath === 'string' && options.oldPath !== ''
     ? requireRepoRelativePath(options.oldPath, 'oldPath')
     : null
-  const contextLines = clampInt(options.contextLines, 3, 0, 50)
-  const maxBytes = options.full === true ? FULL_MAX_DIFF_BYTES : DEFAULT_MAX_DIFF_BYTES
+  const isAllContext = options.contextLines === 'all' || options.fullContext === true
+  const contextLines = isAllContext ? FULL_CONTEXT_LINES : clampInt(options.contextLines, 3, 0, 50)
+  const maxBytes = options.full === true
+    ? (isAllContext ? FULL_CONTEXT_MAX_DIFF_BYTES : FULL_MAX_DIFF_BYTES)
+    : (isAllContext ? FULL_MAX_DIFF_BYTES : DEFAULT_MAX_DIFF_BYTES)
   const timeoutMs = options.timeoutMs
 
   if (options.working === 'untracked') {
     const result = await readUntrackedFileDiff(repoPath, filePath, maxBytes)
-    return { filePath, oldPath, ...result }
+    return { filePath, oldPath, fullContext: isAllContext, ...result }
   }
 
   let args
@@ -895,6 +900,7 @@ export async function getFileDiff(repoPath, options = {}) {
     oldPath,
     binary: parsed.binary,
     truncated,
+    fullContext: isAllContext,
     hunks: parsed.hunks,
   }
 }

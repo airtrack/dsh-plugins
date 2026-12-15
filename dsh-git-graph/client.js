@@ -2,17 +2,29 @@ window.__ModuleLoader__.load({
   id: '@local/dsh-git-graph',
   factory(require) {
     const React = require('react')
+    let Primitives = {}
+    try {
+      Primitives = require('@deepseek-ai/dsh-client-ui-primitives') ?? {}
+    } catch {
+      // Optional in headless test harnesses that omit `@deepseek-ai/dsh-client-ui-primitives`.
+    }
     const h = React.createElement
     const { Component, Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React
+    const dshLanguageForPath = typeof Primitives.languageForPath === 'function' ? Primitives.languageForPath : null
+    const dshUseCodeHighlighter = typeof Primitives.useCodeHighlighter === 'function' ? Primitives.useCodeHighlighter : null
+    const NOOP_HIGHLIGHTER = () => undefined
 
     const NS = 'git-graph'
     const TAB_ID = '@local/dsh-git-graph'
     const TAB_KIND = 'git-graph'
+    const DIFF_TAB_ID = '@local/dsh-git-graph/diff'
+    const DIFF_TAB_KIND = 'git-graph-diff'
+    const DIFF_ADDRESS_PREFIX = 'dsh-resource://git-graph-diff/v1/'
     const API_ROUTE = '/plugin-git-graph/api'
     const ROW_HEIGHT = 26
     const COL_WIDTH = 14
     const GRAPH_PAD_X = 11
-    const PREFS_KEY = 'dsh.git-graph.prefs.v1'
+    const PREFS_KEY = 'dsh.git-graph.prefs.v2'
 
     const DENIAL_MESSAGES = {
       401: 'Authentication is required',
@@ -133,6 +145,7 @@ window.__ModuleLoader__.load({
         'details.treeView': 'Tree view',
         'details.listView': 'List view',
         'details.openFile': 'Open file in DSH',
+        'details.openDiffHint': 'Click a file to open its diff in a new tab',
         'details.noFiles': 'No changed files.',
         'details.selectFile': 'Select a file to inspect its diff',
         'details.comparing': 'Comparing commits',
@@ -140,11 +153,19 @@ window.__ModuleLoader__.load({
         'details.exitCompare': 'Exit compare',
         'diff.unified': 'Unified',
         'diff.split': 'Split',
+        'diff.oldSide': 'Original',
+        'diff.newSide': 'Modified',
+        'diff.badge.staged': 'Staged',
+        'diff.badge.working': 'Working',
+        'diff.badge.untracked': 'Untracked',
+        'diff.invalidTarget': 'Invalid diff target address.',
         'diff.binary': 'Binary file — diff preview unavailable.',
         'diff.empty': 'No textual changes in this file.',
         'diff.truncated': 'Diff output was truncated for performance.',
         'diff.loadFull': 'Load full diff',
         'diff.context': 'Context',
+        'diff.context.all': 'Full file',
+        'diff.restartForFullContext': 'Full-file context requires restarting DSH once to reload the updated plugin backend.',
         'wt.title': 'Uncommitted Changes',
         'wt.commitPlaceholder': 'Commit message… (Ctrl/⌘+Enter to commit)',
         'wt.amend': 'Amend last commit',
@@ -350,6 +371,7 @@ window.__ModuleLoader__.load({
         'details.treeView': '树形视图',
         'details.listView': '列表视图',
         'details.openFile': '在 DSH 中打开文件',
+        'details.openDiffHint': '点击文件在独立标签页打开左右分屏 Diff',
         'details.noFiles': '没有文件变更。',
         'details.selectFile': '点击左侧文件查看 Diff',
         'details.comparing': '对比两次提交',
@@ -357,11 +379,19 @@ window.__ModuleLoader__.load({
         'details.exitCompare': '退出对比',
         'diff.unified': '单栏',
         'diff.split': '分栏',
+        'diff.oldSide': '修改前',
+        'diff.newSide': '修改后',
+        'diff.badge.staged': '已暂存',
+        'diff.badge.working': '工作区',
+        'diff.badge.untracked': '未跟踪',
+        'diff.invalidTarget': '无效的 Diff 地址。',
         'diff.binary': '二进制文件，无法预览文本差异。',
         'diff.empty': '该文件无文本变更。',
         'diff.truncated': '差异内容过大，已截断显示。',
         'diff.loadFull': '加载完整 Diff',
         'diff.context': '上下文',
+        'diff.context.all': '全量',
+        'diff.restartForFullContext': '全量文件上下文需要重启一次 DSH 以加载更新后的插件后端。',
         'wt.title': '未提交的更改',
         'wt.commitPlaceholder': '输入提交说明…（Ctrl/⌘+Enter 提交）',
         'wt.amend': '修改上次提交 (Amend)',
@@ -506,14 +536,14 @@ window.__ModuleLoader__.load({
     }
 
     // -----------------------------------------------------------------------
-    // Preferences persisted in localStorage
+    // Preferences persisted in localStorage & shared across Graph + Diff tabs
     // -----------------------------------------------------------------------
 
     const DEFAULT_PREFS = {
       graphStyle: 'rounded', // 'rounded' | 'angular'
       dateFormat: 'relative', // 'relative' | 'datetime'
       detailLayout: 'bottom', // 'bottom' | 'right'
-      diffMode: 'unified', // 'unified' | 'split'
+      diffMode: 'split', // 'split' (default side-by-side) | 'unified'
       fileView: 'tree', // 'tree' | 'list'
       showRemoteBranches: true,
       showTags: true,
@@ -541,6 +571,139 @@ window.__ModuleLoader__.load({
       } catch {
         // Ignore storage quota or private-mode failures.
       }
+    }
+
+    let sharedPrefs = null
+    const prefsListeners = new Set()
+
+    function getSharedPrefs() {
+      if (sharedPrefs === null) sharedPrefs = loadPrefs()
+      return sharedPrefs
+    }
+
+    function updateSharedPrefs(patch) {
+      sharedPrefs = { ...getSharedPrefs(), ...patch }
+      savePrefs(sharedPrefs)
+      for (const listener of [...prefsListeners]) listener()
+    }
+
+    function subscribePrefs(listener) {
+      prefsListeners.add(listener)
+      return () => { prefsListeners.delete(listener) }
+    }
+
+    function useSharedPrefs() {
+      return useSyncExternalStore(subscribePrefs, getSharedPrefs, getSharedPrefs)
+    }
+
+    // -----------------------------------------------------------------------
+    // Bounded in-memory view caches (preserve state across tab switches/remounts)
+    // -----------------------------------------------------------------------
+
+    const graphViewCache = new Map()
+    const diffViewCache = new Map()
+    const diffTabPrefsCache = new Map()
+    const MAX_HIGHLIGHT_LINES = 5000
+
+    function setBoundedCache(map, key, value, maxSize) {
+      if (map.has(key)) map.delete(key)
+      map.set(key, value)
+      while (map.size > maxSize) {
+        const oldest = map.keys().next().value
+        map.delete(oldest)
+      }
+    }
+
+    function buildGraphQueryKey(repoPath, prefs, branches) {
+      return JSON.stringify({
+        repoPath,
+        order: prefs.order,
+        showRemoteBranches: prefs.showRemoteBranches,
+        showTags: prefs.showTags,
+        showStashes: prefs.showStashes,
+        branches: Array.isArray(branches) ? branches : [],
+      })
+    }
+
+    function diffCacheKey(address, contextLines, full) {
+      return `${address}::${String(contextLines)}::${full ? '1' : '0'}`
+    }
+
+    // -----------------------------------------------------------------------
+    // Independent Diff tab resource-address codec
+    // Format: dsh-resource://git-graph-diff/v1/<mode>/<spec1>/<spec2>/<repo>/<file>/<old>
+    // -----------------------------------------------------------------------
+
+    function fileBaseName(filePath) {
+      const normalized = String(filePath || '').replace(/\\/g, '/')
+      const slash = normalized.lastIndexOf('/')
+      return slash >= 0 ? normalized.slice(slash + 1) : normalized
+    }
+
+    function diffAddress(spec) {
+      const repoEnc = encodeURIComponent(spec.repoPath)
+      const fileEnc = encodeURIComponent(spec.filePath)
+      const oldEnc = spec.oldPath ? `r:${encodeURIComponent(spec.oldPath)}` : 'none'
+      if (spec.mode === 'working') {
+        return `${DIFF_ADDRESS_PREFIX}working/${encodeURIComponent(spec.working)}/worktree/${repoEnc}/${fileEnc}/${oldEnc}`
+      }
+      if (spec.mode === 'compare') {
+        return `${DIFF_ADDRESS_PREFIX}compare/${encodeURIComponent(spec.fromHash)}/${encodeURIComponent(spec.toHash)}/${repoEnc}/${fileEnc}/${oldEnc}`
+      }
+      const stashFlag = spec.isStash === true ? 'stash' : 'commit'
+      return `${DIFF_ADDRESS_PREFIX}commit/${encodeURIComponent(spec.hash)}/${stashFlag}/${repoEnc}/${fileEnc}/${oldEnc}`
+    }
+
+    function parseDiffAddress(address) {
+      if (typeof address !== 'string' || !address.startsWith(DIFF_ADDRESS_PREFIX)) return undefined
+      const parts = address.slice(DIFF_ADDRESS_PREFIX.length).split('/')
+      if (parts.length !== 6) return undefined
+      try {
+        const [mode, spec1Raw, spec2Raw, repoRaw, fileRaw, oldRaw] = parts
+        const repoPath = decodeURIComponent(repoRaw)
+        const filePath = decodeURIComponent(fileRaw)
+        if (!repoPath || !filePath) return undefined
+        const oldPath = oldRaw.startsWith('r:') ? decodeURIComponent(oldRaw.slice(2)) : null
+        if (mode === 'commit') {
+          const hash = decodeURIComponent(spec1Raw)
+          if (!hash) return undefined
+          return { mode: 'commit', hash, isStash: spec2Raw === 'stash', repoPath, filePath, oldPath }
+        }
+        if (mode === 'compare') {
+          const fromHash = decodeURIComponent(spec1Raw)
+          const toHash = decodeURIComponent(spec2Raw)
+          if (!fromHash || !toHash) return undefined
+          return { mode: 'compare', fromHash, toHash, repoPath, filePath, oldPath }
+        }
+        if (mode === 'working') {
+          const working = decodeURIComponent(spec1Raw)
+          if (working !== 'staged' && working !== 'unstaged' && working !== 'untracked') return undefined
+          return { mode: 'working', working, repoPath, filePath, oldPath }
+        }
+        return undefined
+      } catch {
+        return undefined
+      }
+    }
+
+    function diffContextBadge(target, t) {
+      if (!target) return ''
+      if (target.mode === 'compare') {
+        return `${target.fromHash.slice(0, 7)}→${target.toHash.slice(0, 7)}`
+      }
+      if (target.mode === 'working') {
+        if (target.working === 'staged') return t('diff.badge.staged')
+        if (target.working === 'untracked') return t('diff.badge.untracked')
+        return t('diff.badge.working')
+      }
+      return target.isStash ? `stash ${target.hash.slice(0, 7)}` : target.hash.slice(0, 7)
+    }
+
+    function diffTabTitleText(target, t) {
+      if (!target) return t('tab.title')
+      const base = fileBaseName(target.filePath)
+      const badge = diffContextBadge(target, t)
+      return badge ? `${base} (${badge})` : base
     }
 
     // -----------------------------------------------------------------------
@@ -785,6 +948,10 @@ window.__ModuleLoader__.load({
         const rowCols = Math.max(nodeCol + 1, inLanes.length, outLanes.length)
         if (rowCols > maxCols) maxCols = rowCols
 
+        const outgoingRails = outLanes
+          .map((lane, col) => (lane ? { col, colorIndex: lane.colorIndex, dashed: lane.dashed === true } : null))
+          .filter(Boolean)
+
         rows.push({
           hash: commit.hash,
           col: nodeCol,
@@ -796,6 +963,7 @@ window.__ModuleLoader__.load({
           passThrough,
           topEdges,
           bottomEdges,
+          outgoingRails,
         })
         lanes = outLanes
       }
@@ -1231,6 +1399,26 @@ window.__ModuleLoader__.load({
       }, elements)
     }
 
+    /** Continuous vertical graph rails flowing past an inline-expanded commit details panel. */
+    function GraphContinuationCell({ rails, graphWidth }) {
+      const colX = col => GRAPH_PAD_X + col * COL_WIDTH
+      return h('svg', {
+        className: 'gg_svg_cont',
+        width: graphWidth,
+        height: '100%',
+        'aria-hidden': true,
+      }, (rails || []).map((rail, idx) => h('line', {
+        key: idx,
+        x1: colX(rail.col),
+        y1: '0',
+        x2: colX(rail.col),
+        y2: '100%',
+        stroke: laneColor(rail.colorIndex),
+        strokeWidth: 2,
+        strokeDasharray: rail.dashed ? '2.5 2.5' : undefined,
+      })))
+    }
+
     // -----------------------------------------------------------------------
     // Highlight helper for search queries
     // -----------------------------------------------------------------------
@@ -1450,8 +1638,80 @@ window.__ModuleLoader__.load({
     }
 
     // -----------------------------------------------------------------------
-    // Diff Viewer (Unified & Side-by-Side with Inline Character Highlights)
+    // Diff Viewer (Unified & Side-by-Side with DSH Shiki Syntax + Inline Diff)
     // -----------------------------------------------------------------------
+
+    function resolveCodeLanguage(filePath) {
+      if (!filePath) return undefined
+      if (dshLanguageForPath) {
+        const lang = dshLanguageForPath(filePath)
+        if (lang) return lang
+      }
+      const base = fileBaseName(filePath).toLowerCase()
+      if (base === 'makefile' || base === 'gnumakefile') return 'make'
+      if (base === 'cmakelists.txt') return 'cmake'
+      if (base === '.env' || base.startsWith('.env.')) return 'dotenv'
+      if (base === '.bashrc' || base === '.zshrc' || base === '.profile') return 'shellscript'
+      return undefined
+    }
+
+    function useDiffHighlighter(filePath) {
+      const lang = resolveCodeLanguage(filePath)
+      if (dshUseCodeHighlighter) {
+        return dshUseCodeHighlighter(lang)
+      }
+      return NOOP_HIGHLIGHTER
+    }
+
+    function highlightHunkSide(lines, highlighter) {
+      if (!lines || lines.length === 0 || lines.length > MAX_HIGHLIGHT_LINES || typeof highlighter !== 'function') return null
+      const tokenized = highlighter(lines.map(l => l.text).join('\n'))
+      if (!Array.isArray(tokenized)) return null
+      const map = new Map()
+      for (let i = 0; i < lines.length; i += 1) {
+        // Shiki drops a single terminal empty token row; keep an empty array for that line.
+        map.set(lines[i], tokenized[i] ?? [])
+      }
+      return map
+    }
+
+    /**
+     * Intersect Shiki syntax-highlight spans with inline character-diff segments
+     * so modified lines keep both syntax colors and character-level emphasis.
+     */
+    function mergeSyntaxAndInline(spans, inlineParts, expectedLen) {
+      if (!Array.isArray(spans)) return null
+      let spanLen = 0
+      for (let i = 0; i < spans.length; i += 1) spanLen += spans[i].text.length
+      if (spanLen !== expectedLen) return null
+      if (!inlineParts) {
+        return spans.map(s => ({ text: s.text, style: s.style, changed: false }))
+      }
+      const out = []
+      let si = 0
+      let sOff = 0
+      let pi = 0
+      let pOff = 0
+      while (si < spans.length && pi < inlineParts.length) {
+        const span = spans[si]
+        const part = inlineParts[pi]
+        const sRem = span.text.length - sOff
+        const pRem = part.text.length - pOff
+        if (sRem === 0) { si += 1; sOff = 0; continue }
+        if (pRem === 0) { pi += 1; pOff = 0; continue }
+        const take = Math.min(sRem, pRem)
+        out.push({
+          text: span.text.slice(sOff, sOff + take),
+          style: span.style,
+          changed: part.changed === true,
+        })
+        sOff += take
+        pOff += take
+        if (sOff === span.text.length) { si += 1; sOff = 0 }
+        if (pOff === part.text.length) { pi += 1; pOff = 0 }
+      }
+      return out
+    }
 
     function InlineParts({ parts }) {
       return parts.map((p, idx) => (p.changed
@@ -1459,33 +1719,119 @@ window.__ModuleLoader__.load({
         : p.text))
     }
 
-    function DiffViewer({ diff, loading, error, diffMode, onChangeDiffMode, onLoadFull, onOpenFile, t }) {
-      if (loading) {
-        return h('div', { className: 'gg_diff_empty' }, h('span', { className: 'gg_spinner' }), h('span', null, t('common.loading')))
+    function DiffCodeContent({ text, spans, inlineParts }) {
+      const merged = mergeSyntaxAndInline(spans, inlineParts, text.length)
+      if (merged) {
+        return h('span', { className: 'gg_diff_code_span', 'data-diff-code': '' },
+          merged.map((seg, idx) => h('span', {
+            key: idx,
+            className: seg.changed ? 'gg_diff_inline' : undefined,
+            style: seg.style,
+          }, seg.text)))
       }
-      if (error) {
-        return h('div', { className: 'gg_diff_empty gg_diff_err' }, error)
+      if (inlineParts) {
+        return h(InlineParts, { parts: inlineParts })
       }
-      if (!diff) {
-        return h('div', { className: 'gg_diff_empty' }, t('details.selectFile'))
-      }
+      return text
+    }
+
+    function DiffViewer({
+      diff,
+      fallbackPath,
+      loading,
+      error,
+      diffMode,
+      contextLines,
+      contextBadge,
+      oldLabel,
+      newLabel,
+      onChangeDiffMode,
+      onChangeContextLines,
+      onRefresh,
+      onLoadFull,
+      onOpenFile,
+      t,
+    }) {
+      const stats = useMemo(() => {
+        let add = 0
+        let del = 0
+        for (const hunk of (diff?.hunks ?? [])) {
+          for (const line of hunk.lines) {
+            if (line.type === 'add') add += 1
+            else if (line.type === 'del') del += 1
+          }
+        }
+        return { add, del }
+      }, [diff])
+
+      const newFilePath = diff?.filePath || fallbackPath || ''
+      const oldFilePath = diff?.oldPath || newFilePath
+      const newHighlighter = useDiffHighlighter(newFilePath)
+      const oldHighlighter = useDiffHighlighter(oldFilePath)
+
+      const hunkHighlights = useMemo(() => {
+        if (!diff || diff.binary || !diff.hunks || diff.hunks.length === 0) return []
+        return diff.hunks.map((hunk) => {
+          const oldLines = hunk.lines.filter(l => l.type === 'context' || l.type === 'del')
+          const newLines = hunk.lines.filter(l => l.type === 'context' || l.type === 'add')
+          return {
+            old: highlightHunkSide(oldLines, oldHighlighter),
+            new: highlightHunkSide(newLines, newHighlighter),
+          }
+        })
+      }, [diff, oldHighlighter, newHighlighter])
+
+      const pathLabel = diff
+        ? (diff.oldPath ? `${diff.oldPath} → ${diff.filePath}` : diff.filePath)
+        : (fallbackPath || '')
 
       const header = h('div', { className: 'gg_diff_head' },
-        h('span', { className: 'gg_diff_path', title: diff.oldPath ? `${diff.oldPath} → ${diff.filePath}` : diff.filePath },
-          diff.oldPath ? `${diff.oldPath} → ${diff.filePath}` : diff.filePath),
+        h('div', { className: 'gg_diff_title_wrap' },
+          h(Icon, { name: 'split', size: 13 }),
+          h('span', { className: 'gg_diff_path', title: pathLabel }, pathLabel),
+          contextBadge ? h('span', { className: 'gg_sha_pill' }, contextBadge) : null,
+          diff && !diff.binary && (stats.add > 0 || stats.del > 0)
+            ? h('span', { className: 'gg_fnum' },
+              stats.add > 0 ? h('span', { className: 'gg_num_add' }, `+${stats.add}`) : null,
+              stats.del > 0 ? h('span', { className: 'gg_num_del' }, `-${stats.del}`) : null)
+            : null),
         h('div', { className: 'gg_diff_controls' },
+          typeof onChangeContextLines === 'function'
+            ? h('select', {
+              className: 'gg_select_sm',
+              value: String(contextLines ?? 3),
+              title: t('diff.context'),
+              onChange: (e) => {
+                const v = e.target.value
+                onChangeContextLines(v === 'all' ? 'all' : Number(v))
+              },
+            },
+            h('option', { value: '3' }, `${t('diff.context')}: 3`),
+            h('option', { value: '10' }, `${t('diff.context')}: 10`),
+            h('option', { value: '25' }, `${t('diff.context')}: 25`),
+            h('option', { value: 'all' }, `${t('diff.context')}: ${t('diff.context.all')}`))
+            : null,
           h('div', { className: 'gg_seg' },
-            h('button', {
-              type: 'button',
-              className: diffMode === 'unified' ? 'gg_seg_btn is-active' : 'gg_seg_btn',
-              onClick: () => onChangeDiffMode('unified'),
-            }, t('diff.unified')),
             h('button', {
               type: 'button',
               className: diffMode === 'split' ? 'gg_seg_btn is-active' : 'gg_seg_btn',
               onClick: () => onChangeDiffMode('split'),
-            }, t('diff.split'))),
-          onOpenFile
+            }, t('diff.split')),
+            h('button', {
+              type: 'button',
+              className: diffMode === 'unified' ? 'gg_seg_btn is-active' : 'gg_seg_btn',
+              onClick: () => onChangeDiffMode('unified'),
+            }, t('diff.unified'))),
+          typeof onRefresh === 'function'
+            ? h('button', {
+              type: 'button',
+              className: 'gg_iconbtn',
+              disabled: loading,
+              title: t('common.refresh'),
+              onClick: onRefresh,
+            }, h(Icon, { name: 'refresh', size: 13 }))
+            : null,
+          onOpenFile && diff
             ? h('button', {
               type: 'button',
               className: 'gg_iconbtn',
@@ -1493,6 +1839,26 @@ window.__ModuleLoader__.load({
               onClick: () => onOpenFile(diff.filePath),
             }, h(Icon, { name: 'external', size: 13 }))
             : null))
+
+      if (loading && !diff) {
+        return h('div', { className: 'gg_diff_wrap' },
+          header,
+          h('div', { className: 'gg_diff_empty' }, h('span', { className: 'gg_spinner' }), h('span', null, t('common.loading'))))
+      }
+      if (error) {
+        return h('div', { className: 'gg_diff_wrap' },
+          header,
+          h('div', { className: 'gg_diff_empty gg_diff_err' },
+            h('span', null, error),
+            typeof onRefresh === 'function'
+              ? h('button', { type: 'button', className: 'gg_btn gg_btn_sm', onClick: onRefresh }, t('common.retry'))
+              : null))
+      }
+      if (!diff) {
+        return h('div', { className: 'gg_diff_wrap' },
+          header,
+          h('div', { className: 'gg_diff_empty' }, t('details.selectFile')))
+      }
 
       if (diff.binary) {
         return h('div', { className: 'gg_diff_wrap' },
@@ -1508,9 +1874,19 @@ window.__ModuleLoader__.load({
 
       const body = diffMode === 'split'
         ? h('table', { className: 'gg_diff_table gg_diff_split' },
+          h('colgroup', null,
+            h('col', { className: 'gg_col_num' }),
+            h('col', { className: 'gg_col_code' }),
+            h('col', { className: 'gg_col_num' }),
+            h('col', { className: 'gg_col_code' })),
+          h('thead', { className: 'gg_diff_sides' },
+            h('tr', null,
+              h('th', { colSpan: 2, className: 'gg_diff_side_th' }, oldLabel || t('diff.oldSide')),
+              h('th', { colSpan: 2, className: 'gg_diff_side_th gg_d_mid' }, newLabel || t('diff.newSide')))),
           h('tbody', null,
             diff.hunks.map((hunk, hIdx) => {
               const splitRows = buildSplitRows(hunk.lines)
+              const hi = hunkHighlights[hIdx]
               return h(Fragment, { key: hIdx },
                 h('tr', { className: 'gg_diff_hunk' },
                   h('td', { colSpan: 4 }, hunk.header)),
@@ -1521,23 +1897,25 @@ window.__ModuleLoader__.load({
                   const rClass = sr.right
                     ? (sr.right.type === 'add' ? 'gg_d_add' : sr.right.type === 'meta' ? 'gg_d_meta' : '')
                     : 'gg_d_pad'
+                  const lSpans = sr.left && sr.left.type !== 'meta' ? hi?.old?.get(sr.left) : null
+                  const rSpans = sr.right && sr.right.type !== 'meta' ? hi?.new?.get(sr.right) : null
                   return h('tr', { key: `${hIdx}-${rIdx}`, className: 'gg_diff_row' },
                     h('td', { className: `gg_d_num ${lClass}` }, sr.left?.oldNum ?? ''),
                     h('td', { className: `gg_d_code ${lClass}` },
                       sr.left
-                        ? (sr.inline ? h(InlineParts, { parts: sr.inline.oldParts }) : sr.left.text)
+                        ? h(DiffCodeContent, { text: sr.left.text, spans: lSpans, inlineParts: sr.inline?.oldParts ?? null })
                         : ''),
-                    h('td', { className: `gg_d_num ${rClass}` }, sr.right?.newNum ?? ''),
+                    h('td', { className: `gg_d_num gg_d_mid ${rClass}` }, sr.right?.newNum ?? ''),
                     h('td', { className: `gg_d_code ${rClass}` },
                       sr.right
-                        ? (sr.inline ? h(InlineParts, { parts: sr.inline.newParts }) : sr.right.text)
+                        ? h(DiffCodeContent, { text: sr.right.text, spans: rSpans, inlineParts: sr.inline?.newParts ?? null })
                         : ''))
                 }))
             })))
         : h('table', { className: 'gg_diff_table gg_diff_unified' },
           h('tbody', null,
             diff.hunks.map((hunk, hIdx) => {
-              // Compute inline highlights for adjacent del/add pairs in unified mode too.
+              const hi = hunkHighlights[hIdx]
               const inlineMap = new Map()
               let k = 0
               while (k < hunk.lines.length) {
@@ -1568,17 +1946,25 @@ window.__ModuleLoader__.load({
                         ? 'gg_d_meta'
                         : ''
                   const sign = line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' '
-                  const parts = inlineMap.get(lIdx)
+                  const parts = inlineMap.get(lIdx) ?? null
+                  const spans = line.type === 'meta'
+                    ? null
+                    : (line.type === 'add' ? hi?.new?.get(line) : hi?.old?.get(line))
                   return h('tr', { key: `${hIdx}-${lIdx}`, className: `gg_diff_row ${cls}` },
                     h('td', { className: 'gg_d_num' }, line.oldNum ?? ''),
                     h('td', { className: 'gg_d_num' }, line.newNum ?? ''),
                     h('td', { className: 'gg_d_sign' }, sign),
-                    h('td', { className: 'gg_d_code' }, parts ? h(InlineParts, { parts }) : line.text))
+                    h('td', { className: 'gg_d_code' },
+                      h(DiffCodeContent, { text: line.text, spans, inlineParts: parts })))
                 }))
             })))
 
       return h('div', { className: 'gg_diff_wrap' },
         header,
+        contextLines === 'all' && diff.fullContext !== true
+          ? h('div', { className: 'gg_diff_trunc' },
+            h('span', null, t('diff.restartForFullContext')))
+          : null,
         diff.truncated
           ? h('div', { className: 'gg_diff_trunc' },
             h('span', null, t('diff.truncated')),
@@ -1794,15 +2180,9 @@ window.__ModuleLoader__.load({
       commitDetails,
       compareData,
       status,
-      selectedFile,
-      fileDiff,
-      diffLoading,
-      diffError,
       prefs,
       actionBusy,
-      onSelectFile,
-      onLoadFullDiff,
-      onChangeDiffMode,
+      onOpenFileDiff,
       onToggleFileView,
       onJumpToCommit,
       onSwapCompare,
@@ -1869,8 +2249,8 @@ window.__ModuleLoader__.load({
             .then(ok => { if (ok) { setCommitMsg(''); setAmend(false) } })
         }
 
-        return h('div', { className: 'gg_detail_split' },
-          h('div', { className: 'gg_detail_left' },
+        return h('div', { className: 'gg_detail_body' },
+          h('div', { className: 'gg_detail_col' },
             h('div', { className: 'gg_wt_commit' },
               h('textarea', {
                 className: 'gg_textarea gg_wt_msg',
@@ -1906,6 +2286,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'gg_files_bar' },
               h('span', { className: 'gg_files_summary' }, `${total} ${t('details.files', { count: total }).replace(/^\d+\s*/, '')}`),
               h('div', { className: 'gg_files_tools' },
+                h('span', { className: 'gg_diff_hint' }, t('details.openDiffHint')),
                 h('button', {
                   type: 'button',
                   className: 'gg_btn gg_btn_xs',
@@ -1928,70 +2309,56 @@ window.__ModuleLoader__.load({
                     h('div', { className: 'gg_wt_sec_head' },
                       h('span', null, sec.label),
                       h('span', { className: 'gg_count_pill' }, String(sec.items.length))),
-                    sec.items.map(file => {
-                      const active = selectedFile && selectedFile.path === file.path && selectedFile.working === sec.working
-                      return h('div', {
-                        key: `${sec.id}:${file.path}`,
-                        role: 'button',
-                        tabIndex: 0,
-                        className: active ? 'gg_frow gg_ffile gg_frow_active' : 'gg_frow gg_ffile',
-                        style: { paddingLeft: '10px' },
-                        title: file.oldPath ? `${file.oldPath} → ${file.path}` : file.path,
-                        onClick: () => onSelectFile({ ...file, working: sec.working }),
-                        onKeyDown: (e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault()
-                            onSelectFile({ ...file, working: sec.working })
-                          }
-                        },
+                    sec.items.map(file => h('div', {
+                      key: `${sec.id}:${file.path}`,
+                      role: 'button',
+                      tabIndex: 0,
+                      className: 'gg_frow gg_ffile',
+                      style: { paddingLeft: '10px' },
+                      title: file.oldPath ? `${file.oldPath} → ${file.path}` : file.path,
+                      onClick: () => onOpenFileDiff({ ...file, working: sec.working }),
+                      onKeyDown: (e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault()
+                          onOpenFileDiff({ ...file, working: sec.working })
+                        }
                       },
-                      h(StatusPill, { status: file.status }),
-                      h('span', { className: 'gg_fname' }, file.path),
-                      h('span', { className: 'gg_wt_row_acts' },
-                        sec.id === 'staged'
-                          ? h('button', {
+                    },
+                    h(StatusPill, { status: file.status }),
+                    h('span', { className: 'gg_fname' }, file.path),
+                    h('span', { className: 'gg_wt_row_acts' },
+                      sec.id === 'staged'
+                        ? h('button', {
+                          type: 'button',
+                          className: 'gg_fbtn',
+                          title: t('wt.unstage'),
+                          disabled: actionBusy,
+                          onClick: (e) => { e.stopPropagation(); onUnstage({ filePath: file.path }) },
+                        }, h(Icon, { name: 'minus', size: 12 }))
+                        : h(Fragment, null,
+                          h('button', {
                             type: 'button',
                             className: 'gg_fbtn',
-                            title: t('wt.unstage'),
+                            title: t('wt.stage'),
                             disabled: actionBusy,
-                            onClick: (e) => { e.stopPropagation(); onUnstage({ filePath: file.path }) },
-                          }, h(Icon, { name: 'minus', size: 12 }))
-                          : h(Fragment, null,
-                            h('button', {
-                              type: 'button',
-                              className: 'gg_fbtn',
-                              title: t('wt.stage'),
-                              disabled: actionBusy,
-                              onClick: (e) => { e.stopPropagation(); onStage({ filePath: file.path }) },
-                            }, h(Icon, { name: 'plus', size: 12 })),
-                            h('button', {
-                              type: 'button',
-                              className: 'gg_fbtn gg_fbtn_danger',
-                              title: t('wt.discard'),
-                              disabled: actionBusy,
-                              onClick: (e) => { e.stopPropagation(); onDiscard(file.path, sec.id === 'untracked') },
-                            }, h(Icon, { name: 'undo', size: 12 }))),
-                        onOpenFile && file.status !== 'D'
-                          ? h('button', {
+                            onClick: (e) => { e.stopPropagation(); onStage({ filePath: file.path }) },
+                          }, h(Icon, { name: 'plus', size: 12 })),
+                          h('button', {
                             type: 'button',
-                            className: 'gg_fbtn',
-                            title: t('details.openFile'),
-                            onClick: (e) => { e.stopPropagation(); onOpenFile(file.path) },
-                          }, h(Icon, { name: 'external', size: 12 }))
-                          : null))
-                    }))
-                }))),
-          h('div', { className: 'gg_detail_right' },
-            h(DiffViewer, {
-              diff: fileDiff,
-              loading: diffLoading,
-              error: diffError,
-              diffMode: prefs.diffMode,
-              onChangeDiffMode,
-              onLoadFull: onLoadFullDiff,
-              onOpenFile,
-              t,
-            })))
+                            className: 'gg_fbtn gg_fbtn_danger',
+                            title: t('wt.discard'),
+                            disabled: actionBusy,
+                            onClick: (e) => { e.stopPropagation(); onDiscard(file.path, sec.id === 'untracked') },
+                          }, h(Icon, { name: 'undo', size: 12 }))),
+                      onOpenFile && file.status !== 'D'
+                        ? h('button', {
+                          type: 'button',
+                          className: 'gg_fbtn',
+                          title: t('details.openFile'),
+                          onClick: (e) => { e.stopPropagation(); onOpenFile(file.path) },
+                        }, h(Icon, { name: 'external', size: 12 }))
+                        : null))))
+                }))))
       }
 
       const renderHeader = () => {
@@ -2053,8 +2420,8 @@ window.__ModuleLoader__.load({
         renderHeader(),
         detailMode === 'uncommitted'
           ? renderWorkingTree()
-          : h('div', { className: 'gg_detail_split' },
-            h('div', { className: 'gg_detail_left' },
+          : h('div', { className: 'gg_detail_body gg_detail_info_files' },
+            h('div', { className: 'gg_detail_meta_pane' },
               detailMode === 'commit' && commitDetails
                 ? h('div', { className: 'gg_meta_card' },
                   h('div', { className: 'gg_meta_row' },
@@ -2081,9 +2448,8 @@ window.__ModuleLoader__.load({
                       h('span', { className: 'gg_meta_k' }, t('details.committer')),
                       h('span', { className: 'gg_meta_v' }, `${commitDetails.committer} <${commitDetails.committerEmail}> · ${formatFullDate(commitDetails.date)}`))
                     : null,
-                  commitDetails.body
-                    ? h('pre', { className: 'gg_commit_body' }, commitDetails.body)
-                    : null)
+                  h('pre', { className: 'gg_commit_body' },
+                    commitDetails.body ? `${commitDetails.subject}\n\n${commitDetails.body}` : commitDetails.subject))
                 : null,
 
               detailMode === 'compare' && compareData
@@ -2096,8 +2462,9 @@ window.__ModuleLoader__.load({
                     h('span', { className: 'gg_meta_k' }, 'To'),
                     h('button', { type: 'button', className: 'gg_parent_link', onClick: () => onJumpToCommit(compareData.to.hash) }, compareData.to.shortHash),
                     h('span', { className: 'gg_meta_v gg_ellipsis' }, compareData.to.subject)))
-                : null,
+                : null),
 
+            h('div', { className: 'gg_detail_files_pane' },
               h('div', { className: 'gg_files_bar' },
                 h('span', { className: 'gg_files_summary' },
                   stats
@@ -2109,6 +2476,7 @@ window.__ModuleLoader__.load({
                       h('span', { className: 'gg_num_del' }, `-${stats.deletions}`))
                     : t('common.loading')),
                 h('div', { className: 'gg_files_tools' },
+                  h('span', { className: 'gg_diff_hint' }, t('details.openDiffHint')),
                   h('button', {
                     type: 'button',
                     className: 'gg_iconbtn',
@@ -2136,57 +2504,43 @@ window.__ModuleLoader__.load({
                       depth: 0,
                       collapsedDirs,
                       onToggleDir: toggleDir,
-                      selectedKey: selectedFile?.path ?? null,
-                      onSelect: onSelectFile,
+                      selectedKey: null,
+                      onSelect: onOpenFileDiff,
                       onOpenFile,
                       t,
                     })
-                    : filteredFiles.map(file => {
-                      const active = selectedFile?.path === file.path
-                      return h('div', {
-                        key: file.path,
-                        role: 'button',
-                        tabIndex: 0,
-                        className: active ? 'gg_frow gg_ffile gg_frow_active' : 'gg_frow gg_ffile',
-                        style: { paddingLeft: '10px' },
-                        title: file.oldPath ? `${file.oldPath} → ${file.path}` : file.path,
-                        onClick: () => onSelectFile(file),
-                        onKeyDown: (e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault()
-                            onSelectFile(file)
-                          }
-                        },
+                    : filteredFiles.map(file => h('div', {
+                      key: file.path,
+                      role: 'button',
+                      tabIndex: 0,
+                      className: 'gg_frow gg_ffile',
+                      style: { paddingLeft: '10px' },
+                      title: file.oldPath ? `${file.oldPath} → ${file.path}` : file.path,
+                      onClick: () => onOpenFileDiff(file),
+                      onKeyDown: (e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault()
+                          onOpenFileDiff(file)
+                        }
                       },
-                      h(StatusPill, { status: file.status }),
-                      h('span', { className: 'gg_fname' }, file.path),
-                      file.binary
-                        ? h('span', { className: 'gg_fnum gg_fnum_bin' }, 'bin')
-                        : (file.insertions > 0 || file.deletions > 0
-                          ? h('span', { className: 'gg_fnum' },
-                            file.insertions > 0 ? h('span', { className: 'gg_num_add' }, `+${file.insertions}`) : null,
-                            file.deletions > 0 ? h('span', { className: 'gg_num_del' }, `-${file.deletions}`) : null)
-                          : null),
-                      onOpenFile && file.status !== 'D'
-                        ? h('button', {
-                          type: 'button',
-                          className: 'gg_fbtn',
-                          title: t('details.openFile'),
-                          onClick: (e) => { e.stopPropagation(); onOpenFile(file.path) },
-                        }, h(Icon, { name: 'external', size: 12 }))
-                        : null)
-                    }))),
-            h('div', { className: 'gg_detail_right' },
-              h(DiffViewer, {
-                diff: fileDiff,
-                loading: diffLoading,
-                error: diffError,
-                diffMode: prefs.diffMode,
-                onChangeDiffMode,
-                onLoadFull: onLoadFullDiff,
-                onOpenFile,
-                t,
-              }))))
+                    },
+                    h(StatusPill, { status: file.status }),
+                    h('span', { className: 'gg_fname' }, file.path),
+                    file.binary
+                      ? h('span', { className: 'gg_fnum gg_fnum_bin' }, 'bin')
+                      : (file.insertions > 0 || file.deletions > 0
+                        ? h('span', { className: 'gg_fnum' },
+                          file.insertions > 0 ? h('span', { className: 'gg_num_add' }, `+${file.insertions}`) : null,
+                          file.deletions > 0 ? h('span', { className: 'gg_num_del' }, `-${file.deletions}`) : null)
+                        : null),
+                    onOpenFile && file.status !== 'D'
+                      ? h('button', {
+                        type: 'button',
+                        className: 'gg_fbtn',
+                        title: t('details.openFile'),
+                        onClick: (e) => { e.stopPropagation(); onOpenFile(file.path) },
+                      }, h(Icon, { name: 'external', size: 12 }))
+                      : null))))))
     }
 
     // -----------------------------------------------------------------------
@@ -2334,15 +2688,10 @@ window.__ModuleLoader__.load({
                 h('button', { type: 'button', className: prefs.dateFormat === 'relative' ? 'gg_seg_btn is-active' : 'gg_seg_btn', onClick: () => onUpdatePrefs({ dateFormat: 'relative' }) }, t('settings.dateFormat.relative')),
                 h('button', { type: 'button', className: prefs.dateFormat === 'datetime' ? 'gg_seg_btn is-active' : 'gg_seg_btn', onClick: () => onUpdatePrefs({ dateFormat: 'datetime' }) }, t('settings.dateFormat.datetime')))),
             h('div', { className: 'gg_set_row' },
-              h('span', null, t('settings.detailLayout')),
-              h('div', { className: 'gg_seg' },
-                h('button', { type: 'button', className: prefs.detailLayout === 'bottom' ? 'gg_seg_btn is-active' : 'gg_seg_btn', onClick: () => onUpdatePrefs({ detailLayout: 'bottom' }) }, t('settings.detailLayout.bottom')),
-                h('button', { type: 'button', className: prefs.detailLayout === 'right' ? 'gg_seg_btn is-active' : 'gg_seg_btn', onClick: () => onUpdatePrefs({ detailLayout: 'right' }) }, t('settings.detailLayout.right')))),
-            h('div', { className: 'gg_set_row' },
               h('span', null, t('settings.diffMode')),
               h('div', { className: 'gg_seg' },
-                h('button', { type: 'button', className: prefs.diffMode === 'unified' ? 'gg_seg_btn is-active' : 'gg_seg_btn', onClick: () => onUpdatePrefs({ diffMode: 'unified' }) }, t('settings.diffMode.unified')),
-                h('button', { type: 'button', className: prefs.diffMode === 'split' ? 'gg_seg_btn is-active' : 'gg_seg_btn', onClick: () => onUpdatePrefs({ diffMode: 'split' }) }, t('settings.diffMode.split')))),
+                h('button', { type: 'button', className: prefs.diffMode === 'split' ? 'gg_seg_btn is-active' : 'gg_seg_btn', onClick: () => onUpdatePrefs({ diffMode: 'split' }) }, t('settings.diffMode.split')),
+                h('button', { type: 'button', className: prefs.diffMode === 'unified' ? 'gg_seg_btn is-active' : 'gg_seg_btn', onClick: () => onUpdatePrefs({ diffMode: 'unified' }) }, t('settings.diffMode.unified')))),
             h('div', { className: 'gg_set_checks' },
               h('label', { className: 'gg_checkbox gg_checkbox_sm' },
                 h('input', { type: 'checkbox', checked: prefs.showRemoteBranches, onChange: e => onUpdatePrefs({ showRemoteBranches: e.target.checked }) }),
@@ -2401,16 +2750,23 @@ window.__ModuleLoader__.load({
     // Main Git Graph Workspace Component (rendered per session tab)
     // -----------------------------------------------------------------------
 
-    function GitGraphWorkspace({ cwd, sessionId, tabActions, t }) {
-      const [prefs, setPrefs] = useState(loadPrefs)
-      const [repos, setRepos] = useState([])
-      const [activeRepo, setActiveRepo] = useState(null)
-      const [notRepo, setNotRepo] = useState(false)
-      const [graph, setGraph] = useState(null)
-      const [loading, setLoading] = useState(true)
+    function GitGraphWorkspace({ cwd, sessionId, tabActions, openResourceFallback, t }) {
+      const prefs = useSharedPrefs()
+      const cacheKey = cwd ? `${sessionId || ''}::${cwd}` : ''
+      const initialCacheRef = useRef(undefined)
+      if (initialCacheRef.current === undefined) {
+        initialCacheRef.current = cacheKey ? (graphViewCache.get(cacheKey) ?? null) : null
+      }
+      const initialCache = initialCacheRef.current
+
+      const [repos, setRepos] = useState(() => initialCache?.repos ?? [])
+      const [activeRepo, setActiveRepo] = useState(() => initialCache?.activeRepo ?? null)
+      const [notRepo, setNotRepo] = useState(() => initialCache?.notRepo ?? false)
+      const [graph, setGraph] = useState(() => initialCache?.graph ?? null)
+      const [loading, setLoading] = useState(() => (initialCache ? false : true))
       const [loadingMore, setLoadingMore] = useState(false)
       const [error, setError] = useState(null)
-      const [selectedBranches, setSelectedBranches] = useState([])
+      const [selectedBranches, setSelectedBranches] = useState(() => initialCache?.selectedBranches ?? [])
 
       // Search state
       const [searchOpen, setSearchOpen] = useState(false)
@@ -2421,23 +2777,17 @@ window.__ModuleLoader__.load({
       const [matchIdx, setMatchIdx] = useState(0)
 
       // Selection, details & compare state
-      const [detailMode, setDetailMode] = useState(null) // null | 'commit' | 'compare' | 'uncommitted'
-      const [selectedHash, setSelectedHash] = useState(null)
-      const [compareAnchor, setCompareAnchor] = useState(null)
-      const [commitDetails, setCommitDetails] = useState(null)
-      const [compareData, setCompareData] = useState(null)
-      const [selectedFile, setSelectedFile] = useState(null)
-      const [fileDiff, setFileDiff] = useState(null)
-      const [diffLoading, setDiffLoading] = useState(false)
-      const [diffError, setDiffError] = useState(null)
+      const [detailMode, setDetailMode] = useState(() => initialCache?.detailMode ?? null) // null | 'commit' | 'compare' | 'uncommitted'
+      const [selectedHash, setSelectedHash] = useState(() => initialCache?.selectedHash ?? null)
+      const [compareAnchor, setCompareAnchor] = useState(() => initialCache?.compareAnchor ?? null)
+      const [commitDetails, setCommitDetails] = useState(() => initialCache?.commitDetails ?? null)
+      const [compareData, setCompareData] = useState(() => initialCache?.compareData ?? null)
 
-      // Split ratio (percentage for details pane)
-      const [detailRatio, setDetailRatio] = useState(44)
       const rootRef = useRef(null)
-      const draggingRef = useRef(null)
-      const bodyRef = useRef(null)
       const searchInputRef = useRef(null)
       const rowRefs = useRef(new Map())
+      const hydratedCacheKeyRef = useRef(initialCache ? cacheKey : null)
+      const loadedQueryKeyRef = useRef(initialCache?.queryKey ?? null)
 
       // Menus, dialogs, toasts
       const [contextMenu, setContextMenu] = useState(null)
@@ -2460,13 +2810,7 @@ window.__ModuleLoader__.load({
 
       useEffect(() => () => { if (toastTimer.current) clearTimeout(toastTimer.current) }, [])
 
-      const updatePrefs = useCallback((patch) => {
-        setPrefs(prev => {
-          const next = { ...prev, ...patch }
-          savePrefs(next)
-          return next
-        })
-      }, [])
+      const updatePrefs = updateSharedPrefs
 
       // Fetch graph data for a repo
       const loadGraph = useCallback(async (repoPath, options = {}) => {
@@ -2475,6 +2819,10 @@ window.__ModuleLoader__.load({
         requestSeq.current = seq
         const append = options.append === true
         const skip = append ? (options.skip ?? 0) : 0
+        const queryBranches = options.branches ?? selectedBranches
+        if (!append) {
+          loadedQueryKeyRef.current = buildGraphQueryKey(repoPath, prefs, queryBranches)
+        }
         if (append) setLoadingMore(true)
         else setLoading(true)
         setError(null)
@@ -2484,7 +2832,7 @@ window.__ModuleLoader__.load({
             cwd,
             repoPath,
             skip,
-            branches: options.branches ?? selectedBranches,
+            branches: queryBranches,
             showRemoteBranches: prefs.showRemoteBranches,
             showTags: prefs.showTags,
             showStashes: prefs.showStashes,
@@ -2553,86 +2901,79 @@ window.__ModuleLoader__.load({
         }
       }, [cwd, loadGraph])
 
-      // Reset view state on cwd change
+      // Hydrate from cache or discover repos when session cwd changes (never resets on tab switch)
       useEffect(() => {
+        if (cacheKey && hydratedCacheKeyRef.current === cacheKey) return
+        const cached = cacheKey ? graphViewCache.get(cacheKey) : null
+        hydratedCacheKeyRef.current = cacheKey || null
+        if (cached) {
+          loadedQueryKeyRef.current = cached.queryKey ?? null
+          setRepos(cached.repos ?? [])
+          setActiveRepo(cached.activeRepo ?? null)
+          setNotRepo(cached.notRepo === true)
+          setGraph(cached.graph ?? null)
+          setSelectedBranches(cached.selectedBranches ?? [])
+          setDetailMode(cached.detailMode ?? null)
+          setSelectedHash(cached.selectedHash ?? null)
+          setCompareAnchor(cached.compareAnchor ?? null)
+          setCommitDetails(cached.commitDetails ?? null)
+          setCompareData(cached.compareData ?? null)
+          setLoading(false)
+          setError(null)
+          return
+        }
+        loadedQueryKeyRef.current = null
         setSelectedBranches([])
         setActiveRepo(null)
+        setNotRepo(false)
+        setGraph(null)
         setDetailMode(null)
         setSelectedHash(null)
         setCompareAnchor(null)
         setCommitDetails(null)
         setCompareData(null)
-        setSelectedFile(null)
-        setFileDiff(null)
-        void discoverReposForCwd()
-      }, [cwd])
+        if (cwd) void discoverReposForCwd()
+      }, [cacheKey, cwd])
 
-      // Single authoritative loader whenever activeRepo or query options change
+      // Single authoritative loader whenever activeRepo or query options actually change
+      const currentQueryKey = activeRepo ? buildGraphQueryKey(activeRepo, prefs, selectedBranches) : null
       useEffect(() => {
-        if (!activeRepo) return
+        if (!activeRepo || !currentQueryKey) return
+        if (loadedQueryKeyRef.current === currentQueryKey) return
+        loadedQueryKeyRef.current = currentQueryKey
         void loadGraph(activeRepo, { append: false })
-      }, [activeRepo, prefs.order, prefs.showRemoteBranches, prefs.showTags, prefs.showStashes, selectedBranches, loadGraph])
+      }, [activeRepo, currentQueryKey, loadGraph])
+
+      // Keep in-memory session cache up to date so switching tabs/remounting restores exact state
+      useEffect(() => {
+        if (!cacheKey || (!graph && !notRepo)) return
+        setBoundedCache(graphViewCache, cacheKey, {
+          repos,
+          activeRepo,
+          notRepo,
+          graph,
+          selectedBranches,
+          detailMode,
+          selectedHash,
+          compareAnchor,
+          commitDetails,
+          compareData,
+          queryKey: loadedQueryKeyRef.current,
+        }, 20)
+      }, [cacheKey, repos, activeRepo, notRepo, graph, selectedBranches, detailMode, selectedHash, compareAnchor, commitDetails, compareData])
 
       const refreshCurrent = useCallback(() => {
         if (activeRepo) void loadGraph(activeRepo, { append: false })
         else void discoverReposForCwd()
       }, [activeRepo, discoverReposForCwd, loadGraph])
 
-      // Bind DSH right-sidebar refresh shortcut command
+      // Bind DSH right-sidebar refresh shortcut command (manual refresh only)
       useEffect(() => {
         if (!tabActions || typeof tabActions.bindCommands !== 'function') return undefined
         return tabActions.bindCommands({ refresh: refreshCurrent })
       }, [tabActions, refreshCurrent])
 
-      // Refresh on window focus (picks up external git commands / agent tool edits!)
-      useEffect(() => {
-        if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
-        let lastRefresh = 0
-        const onFocus = () => {
-          const now = Date.now()
-          if (now - lastRefresh < 2500) return
-          lastRefresh = now
-          if (activeRepo) void loadGraph(activeRepo, { append: false })
-        }
-        window.addEventListener('focus', onFocus)
-        return () => window.removeEventListener('focus', onFocus)
-      }, [activeRepo, loadGraph])
-
-      // Load file diff
-      const loadFileDiff = useCallback(async (file, opts = {}) => {
-        if (!activeRepo || !file) return
-        setSelectedFile(file)
-        setDiffLoading(true)
-        setDiffError(null)
-        try {
-          const payload = {
-            op: 'fileDiff',
-            cwd,
-            repoPath: activeRepo,
-            filePath: file.path,
-            oldPath: file.oldPath,
-            full: opts.full === true,
-          }
-          if (file.working) {
-            payload.working = file.working
-          } else if (opts.compareFrom && opts.compareTo) {
-            payload.fromHash = opts.compareFrom
-            payload.toHash = opts.compareTo
-          } else if (opts.hash) {
-            payload.hash = opts.hash
-            payload.isStash = opts.isStash === true
-          }
-          const res = await api(payload)
-          setFileDiff(res)
-        } catch (err) {
-          setDiffError(err instanceof Error ? err.message : String(err))
-          setFileDiff(null)
-        } finally {
-          setDiffLoading(false)
-        }
-      }, [activeRepo, cwd])
-
-      // Open single commit details
+      // Open single commit details (metadata, full message, and changed files)
       const openCommitDetails = useCallback(async (commit) => {
         if (!activeRepo || !commit) return
         setDetailMode('commit')
@@ -2640,9 +2981,6 @@ window.__ModuleLoader__.load({
         setCompareAnchor(null)
         setCompareData(null)
         setCommitDetails(null)
-        setSelectedFile(null)
-        setFileDiff(null)
-        setDiffError(null)
         try {
           const details = await api({
             op: 'commitDetails',
@@ -2652,13 +2990,10 @@ window.__ModuleLoader__.load({
             isStash: commit.isStash === true,
           })
           setCommitDetails(details)
-          if (details.files && details.files.length > 0) {
-            void loadFileDiff(details.files[0], { hash: details.hash, isStash: details.isStash })
-          }
         } catch (err) {
           showToast('error', err instanceof Error ? err.message : String(err))
         }
-      }, [activeRepo, cwd, loadFileDiff, showToast])
+      }, [activeRepo, cwd, showToast])
 
       // Open commit-to-commit comparison
       const openCompare = useCallback(async (fromHash, toHash) => {
@@ -2668,9 +3003,6 @@ window.__ModuleLoader__.load({
         setCompareAnchor(fromHash)
         setCommitDetails(null)
         setCompareData(null)
-        setSelectedFile(null)
-        setFileDiff(null)
-        setDiffError(null)
         try {
           const data = await api({
             op: 'compareCommits',
@@ -2680,13 +3012,10 @@ window.__ModuleLoader__.load({
             toHash,
           })
           setCompareData(data)
-          if (data.files && data.files.length > 0) {
-            void loadFileDiff(data.files[0], { compareFrom: data.from.hash, compareTo: data.to.hash })
-          }
         } catch (err) {
           showToast('error', err instanceof Error ? err.message : String(err))
         }
-      }, [activeRepo, cwd, loadFileDiff, showToast])
+      }, [activeRepo, cwd, showToast])
 
       // Open uncommitted changes view
       const openUncommitted = useCallback(() => {
@@ -2695,21 +3024,7 @@ window.__ModuleLoader__.load({
         setCompareAnchor(null)
         setCommitDetails(null)
         setCompareData(null)
-        setSelectedFile(null)
-        setFileDiff(null)
-        setDiffError(null)
-        const st = graph?.status
-        if (st) {
-          const first = st.staged[0]
-            ? { ...st.staged[0], working: 'staged' }
-            : st.unstaged[0]
-              ? { ...st.unstaged[0], working: 'unstaged' }
-              : st.untracked[0]
-                ? { ...st.untracked[0], working: 'untracked' }
-                : null
-          if (first) void loadFileDiff(first)
-        }
-      }, [graph, loadFileDiff])
+      }, [])
 
       // Build unified display rows (optional Uncommitted row + commits)
       const displayCommits = useMemo(() => {
@@ -2836,40 +3151,18 @@ window.__ModuleLoader__.load({
         if (e.key === 'Enter' && selectedHash) {
           const target = visibleCommits.find(c => c.hash === selectedHash)
           if (target) {
-            if (target.isUncommitted) openUncommitted()
-            else void openCommitDetails(target)
+            if (target.isUncommitted) {
+              if (detailMode === 'uncommitted') setDetailMode(null)
+              else openUncommitted()
+            } else if ((detailMode === 'commit' || detailMode === 'compare') && selectedHash === target.hash) {
+              setDetailMode(null)
+              setCompareAnchor(null)
+            } else {
+              void openCommitDetails(target)
+            }
           }
         }
       }, [contextMenu, detailMode, openCommitDetails, openUncommitted, searchOpen, selectedHash, visibleCommits])
-
-      // Split resizer pointer handlers
-      const startResize = useCallback((e) => {
-        e.preventDefault()
-        const box = bodyRef.current?.getBoundingClientRect()
-        if (!box) return
-        draggingRef.current = {
-          horizontal: prefs.detailLayout === 'right',
-          box,
-        }
-        const onMove = (ev) => {
-          const d = draggingRef.current
-          if (!d) return
-          if (d.horizontal) {
-            const pct = ((d.box.right - ev.clientX) / d.box.width) * 100
-            setDetailRatio(Math.min(78, Math.max(24, pct)))
-          } else {
-            const pct = ((d.box.bottom - ev.clientY) / d.box.height) * 100
-            setDetailRatio(Math.min(78, Math.max(22, pct)))
-          }
-        }
-        const onUp = () => {
-          draggingRef.current = null
-          window.removeEventListener('mousemove', onMove)
-          window.removeEventListener('mouseup', onUp)
-        }
-        window.addEventListener('mousemove', onMove)
-        window.addEventListener('mouseup', onUp)
-      }, [prefs.detailLayout])
 
       // Execute a mutating git action and refresh
       const runAction = useCallback(async (op, params, label) => {
@@ -2884,11 +3177,6 @@ window.__ModuleLoader__.load({
             await loadGraph(activeRepo, { append: false })
             if (op === 'commit' && detailMode === 'uncommitted') {
               setDetailMode(null)
-              setSelectedFile(null)
-              setFileDiff(null)
-            } else if (detailMode === 'uncommitted') {
-              setSelectedFile(null)
-              setFileDiff(null)
             }
           }
           return true
@@ -2906,11 +3194,58 @@ window.__ModuleLoader__.load({
         })
       }, [showToast, t])
 
+      const openResourceAddress = useCallback((address) => {
+        if (!address) return
+        if (tabActions && typeof tabActions.openResource === 'function') {
+          tabActions.openResource(address)
+          return
+        }
+        if (typeof openResourceFallback === 'function') {
+          openResourceFallback(address)
+        }
+      }, [openResourceFallback, tabActions])
+
+      const canOpenResource = (tabActions && typeof tabActions.openResource === 'function')
+        || typeof openResourceFallback === 'function'
+
       const handleOpenFileInDsh = useCallback((relPath) => {
-        if (!activeRepo || !sessionId || !tabActions || typeof tabActions.openResource !== 'function') return
+        if (!activeRepo || !sessionId || !canOpenResource) return
         const full = joinRepoFile(activeRepo, relPath)
-        tabActions.openResource(sessionFileAddress(sessionId, full))
-      }, [activeRepo, sessionId, tabActions])
+        openResourceAddress(sessionFileAddress(sessionId, full))
+      }, [activeRepo, canOpenResource, openResourceAddress, sessionId])
+
+      const openFileDiffTab = useCallback((file) => {
+        if (!activeRepo || !file || !file.path) return
+        let address = null
+        if (detailMode === 'uncommitted' || file.working) {
+          address = diffAddress({
+            mode: 'working',
+            working: file.working || 'unstaged',
+            repoPath: activeRepo,
+            filePath: file.path,
+            oldPath: file.oldPath || null,
+          })
+        } else if (detailMode === 'compare' && compareData) {
+          address = diffAddress({
+            mode: 'compare',
+            fromHash: compareData.from.hash,
+            toHash: compareData.to.hash,
+            repoPath: activeRepo,
+            filePath: file.path,
+            oldPath: file.oldPath || null,
+          })
+        } else if (commitDetails) {
+          address = diffAddress({
+            mode: 'commit',
+            hash: commitDetails.hash,
+            isStash: commitDetails.isStash === true,
+            repoPath: activeRepo,
+            filePath: file.path,
+            oldPath: file.oldPath || null,
+          })
+        }
+        if (address) openResourceAddress(address)
+      }, [activeRepo, commitDetails, compareData, detailMode, openResourceAddress])
 
       // Dialog triggers
       const openDialogFor = useCallback((kind, target) => {
@@ -3289,9 +3624,13 @@ window.__ModuleLoader__.load({
         }
       }, [activeRepo, fetching, runAction, t])
 
-      // Row click handler (click = details, Ctrl/Cmd/Shift+click = compare!)
+      // Row click handler (click = toggle inline details right below the row, Ctrl/Cmd/Shift+click = compare!)
       const handleRowClick = useCallback((e, commit) => {
         if (commit.isUncommitted) {
+          if (detailMode === 'uncommitted' && selectedHash === '__UNCOMMITTED__') {
+            setDetailMode(null)
+            return
+          }
           openUncommitted()
           return
         }
@@ -3299,8 +3638,9 @@ window.__ModuleLoader__.load({
           void openCompare(selectedHash, commit.hash)
           return
         }
-        if (detailMode === 'commit' && selectedHash === commit.hash) {
+        if ((detailMode === 'commit' || detailMode === 'compare') && selectedHash === commit.hash) {
           setDetailMode(null)
+          setCompareAnchor(null)
           return
         }
         void openCommitDetails(commit)
@@ -3332,10 +3672,11 @@ window.__ModuleLoader__.load({
 
       const status = graph?.status
       const hasRemotes = (graph?.remotes?.length ?? 0) > 0
-      const detailOpen = detailMode !== null
-      const splitClass = detailOpen
-        ? (prefs.detailLayout === 'right' ? 'gg_body gg_body_right' : 'gg_body gg_body_bottom')
-        : 'gg_body'
+      const expandedHash = detailMode === 'uncommitted'
+        ? '__UNCOMMITTED__'
+        : (detailMode === 'commit' || detailMode === 'compare')
+          ? selectedHash
+          : null
 
       return h('div', { ref: rootRef, className: 'gg_root', tabIndex: -1, onKeyDown: handleRootKeyDown, 'data-plugin': 'git-graph' },
         h(StyleBridge, { rootRef }),
@@ -3505,172 +3846,152 @@ window.__ModuleLoader__.load({
               h(Icon, { name: 'close', size: 13 })))
           : null,
 
-        // 4. Main Split Body (Commit Table + Optional Details Drawer)
-        h('div', { className: splitClass, ref: bodyRef },
-          h('div', {
-            className: 'gg_table_pane',
-            style: detailOpen
-              ? (prefs.detailLayout === 'right'
-                ? { width: `${100 - detailRatio}%` }
-                : { height: `${100 - detailRatio}%` })
-              : undefined,
-          },
-          error && !graph
-            ? h('div', { className: 'gg_state_wrap' },
-              h('strong', { className: 'gg_state_title' }, t('state.errorTitle')),
-              h('p', { className: 'gg_state_hint' }, error),
-              h('button', { type: 'button', className: 'gg_btn', onClick: refreshCurrent }, t('common.retry')))
-            : loading && !graph
-              ? h('div', { className: 'gg_state_wrap' }, h('span', { className: 'gg_spinner' }), h('span', null, t('common.loading')))
-              : h('div', { className: 'gg_table_scroll' },
-                h('div', {
-                  className: 'gg_thead',
-                  style: { '--gg-graph-w': `${graphWidth}px` },
-                },
-                h('div', { className: 'gg_th gg_c_graph' }, t('col.graph')),
-                h('div', { className: 'gg_th gg_c_desc' }, t('col.description')),
-                h('div', { className: 'gg_th gg_c_date' }, t('col.date')),
-                h('div', { className: 'gg_th gg_c_author' }, t('col.author')),
-                h('div', { className: 'gg_th gg_c_sha' }, t('col.commit'))),
+        // 4. Main Commit Table with Inline Accordion Details (at most one expanded row at a time)
+        h('div', { className: 'gg_body' },
+          h('div', { className: 'gg_table_pane' },
+            error && !graph
+              ? h('div', { className: 'gg_state_wrap' },
+                h('strong', { className: 'gg_state_title' }, t('state.errorTitle')),
+                h('p', { className: 'gg_state_hint' }, error),
+                h('button', { type: 'button', className: 'gg_btn', onClick: refreshCurrent }, t('common.retry')))
+              : loading && !graph
+                ? h('div', { className: 'gg_state_wrap' }, h('span', { className: 'gg_spinner' }), h('span', null, t('common.loading')))
+                : h('div', { className: 'gg_table_scroll' },
+                  h('div', {
+                    className: 'gg_thead',
+                    style: { '--gg-graph-w': `${graphWidth}px` },
+                  },
+                  h('div', { className: 'gg_th gg_c_graph' }, t('col.graph')),
+                  h('div', { className: 'gg_th gg_c_desc' }, t('col.description')),
+                  h('div', { className: 'gg_th gg_c_date' }, t('col.date')),
+                  h('div', { className: 'gg_th gg_c_author' }, t('col.author')),
+                  h('div', { className: 'gg_th gg_c_sha' }, t('col.commit'))),
 
-                visibleCommits.length === 0
-                  ? h('div', { className: 'gg_state_wrap' },
-                    h('strong', { className: 'gg_state_title' }, t('state.emptyRepoTitle')),
-                    h('p', { className: 'gg_state_hint' }, fill(t('state.emptyRepoHint'), { branch: status?.headBranch || 'main' })))
-                  : h('div', { className: 'gg_tbody', role: 'list', style: { '--gg-graph-w': `${graphWidth}px` } },
-                    visibleCommits.map((commit, idx) => {
-                      const row = layout.rows[idx]
-                      const isSelected = selectedHash === commit.hash
-                      const isComparePeer = compareAnchor === commit.hash
-                      const isMatch = matchedSet !== null && matchedSet.has(commit.hash)
-                      const isCurrentMatch = matchedHashes && matchedHashes[matchIdx] === commit.hash
-                      const isDetachedHead = row.isHead && status?.detached === true
-                      const rowClasses = [
-                        'gg_row',
-                        commit.isUncommitted ? 'gg_row_uncommitted' : '',
-                        row.isHead ? 'gg_row_head' : '',
-                        isSelected ? 'is-selected' : '',
-                        isComparePeer ? 'is-compare' : '',
-                        isMatch ? 'is-match' : '',
-                        isCurrentMatch ? 'is-match-current' : '',
-                      ].filter(Boolean).join(' ')
+                  visibleCommits.length === 0
+                    ? h('div', { className: 'gg_state_wrap' },
+                      h('strong', { className: 'gg_state_title' }, t('state.emptyRepoTitle')),
+                      h('p', { className: 'gg_state_hint' }, fill(t('state.emptyRepoHint'), { branch: status?.headBranch || 'main' })))
+                    : h('div', { className: 'gg_tbody', role: 'list', style: { '--gg-graph-w': `${graphWidth}px` } },
+                      visibleCommits.map((commit, idx) => {
+                        const row = layout.rows[idx]
+                        const isSelected = selectedHash === commit.hash
+                        const isExpanded = expandedHash === commit.hash
+                        const isComparePeer = compareAnchor === commit.hash
+                        const isMatch = matchedSet !== null && matchedSet.has(commit.hash)
+                        const isCurrentMatch = matchedHashes && matchedHashes[matchIdx] === commit.hash
+                        const isDetachedHead = row.isHead && status?.detached === true
+                        const rowClasses = [
+                          'gg_row',
+                          commit.isUncommitted ? 'gg_row_uncommitted' : '',
+                          row.isHead ? 'gg_row_head' : '',
+                          isSelected ? 'is-selected' : '',
+                          isExpanded ? 'is-expanded' : '',
+                          isComparePeer ? 'is-compare' : '',
+                          isMatch ? 'is-match' : '',
+                          isCurrentMatch ? 'is-match-current' : '',
+                        ].filter(Boolean).join(' ')
 
-                      return h('div', {
-                        key: commit.hash,
-                        ref: (el) => {
-                          if (el) rowRefs.current.set(commit.hash, el)
-                          else rowRefs.current.delete(commit.hash)
+                        const rowEl = h('div', {
+                          key: commit.hash,
+                          ref: (el) => {
+                            if (el) rowRefs.current.set(commit.hash, el)
+                            else rowRefs.current.delete(commit.hash)
+                          },
+                          role: 'listitem',
+                          'aria-expanded': isExpanded,
+                          className: rowClasses,
+                          onClick: e => handleRowClick(e, commit),
+                          onContextMenu: e => openCommitMenu(e, commit),
                         },
-                        role: 'listitem',
-                        className: rowClasses,
-                        onClick: e => handleRowClick(e, commit),
-                        onContextMenu: e => openCommitMenu(e, commit),
-                      },
-                      h('div', { className: 'gg_td gg_c_graph' },
-                        h(GraphCell, { row, graphWidth, graphStyle: prefs.graphStyle })),
-                      h('div', { className: 'gg_td gg_c_desc' },
-                        isComparePeer ? h('span', { className: 'gg_cmp_badge' }, 'A') : null,
-                        detailMode === 'compare' && isSelected ? h('span', { className: 'gg_cmp_badge gg_cmp_b' }, 'B') : null,
-                        commit.isUncommitted
-                          ? h('div', { className: 'gg_uncommitted_cell' },
-                            h('span', { className: 'gg_uncommitted_label' }, t('row.uncommitted')),
-                            status.conflicts.length > 0 ? h('span', { className: 'gg_wt_pill gg_wt_pill_err' }, fill(t('row.conflicts'), { count: status.conflicts.length })) : null,
-                            status.staged.length > 0 ? h('span', { className: 'gg_wt_pill gg_wt_pill_add' }, fill(t('row.staged'), { count: status.staged.length })) : null,
-                            status.unstaged.length > 0 ? h('span', { className: 'gg_wt_pill gg_wt_pill_mod' }, fill(t('row.modified'), { count: status.unstaged.length })) : null,
-                            status.untracked.length > 0 ? h('span', { className: 'gg_wt_pill' }, fill(t('row.untracked'), { count: status.untracked.length })) : null)
-                          : h(Fragment, null,
-                            h(RefBadges, {
-                              commit,
-                              isDetachedHead,
-                              laneHex: laneColor(row.colorIndex),
-                              onRefContextMenu: openRefMenu,
-                              onTagClick: handleViewTag,
-                              t,
-                            }),
-                            h('span', { className: 'gg_subj', title: commit.subject },
-                              h(HighlightText, { text: commit.subject, matcher: searchMatcher })))),
-                      h('div', {
-                        className: 'gg_td gg_c_date',
-                        title: commit.isUncommitted ? '' : formatFullDate(commit.date),
-                      }, commit.isUncommitted ? '' : formatDate(t, commit.date, prefs.dateFormat)),
-                      h('div', {
-                        className: 'gg_td gg_c_author',
-                        title: commit.authorEmail ? `${commit.author} <${commit.authorEmail}>` : commit.author,
-                      }, commit.isUncommitted ? '*' : h(HighlightText, { text: commit.author, matcher: searchMatcher })),
-                      h('div', { className: 'gg_td gg_c_sha' },
-                        commit.isUncommitted
-                          ? h('span', { className: 'gg_muted' }, '*')
-                          : h(Fragment, null,
-                            h('code', { className: 'gg_sha_text' }, h(HighlightText, { text: commit.shortHash, matcher: searchMatcher })),
-                            h('button', {
-                              type: 'button',
-                              className: 'gg_sha_copy',
-                              title: t('menu.copyHash'),
-                              onClick: (e) => { e.stopPropagation(); handleCopy(commit.hash) },
-                            }, h(Icon, { name: 'copy', size: 11 })))))
-                    })),
+                        h('div', { className: 'gg_td gg_c_graph' },
+                          h(GraphCell, { row, graphWidth, graphStyle: prefs.graphStyle })),
+                        h('div', { className: 'gg_td gg_c_desc' },
+                          isComparePeer ? h('span', { className: 'gg_cmp_badge' }, 'A') : null,
+                          detailMode === 'compare' && isSelected ? h('span', { className: 'gg_cmp_badge gg_cmp_b' }, 'B') : null,
+                          commit.isUncommitted
+                            ? h('div', { className: 'gg_uncommitted_cell' },
+                              h('span', { className: 'gg_uncommitted_label' }, t('row.uncommitted')),
+                              status.conflicts.length > 0 ? h('span', { className: 'gg_wt_pill gg_wt_pill_err' }, fill(t('row.conflicts'), { count: status.conflicts.length })) : null,
+                              status.staged.length > 0 ? h('span', { className: 'gg_wt_pill gg_wt_pill_add' }, fill(t('row.staged'), { count: status.staged.length })) : null,
+                              status.unstaged.length > 0 ? h('span', { className: 'gg_wt_pill gg_wt_pill_mod' }, fill(t('row.modified'), { count: status.unstaged.length })) : null,
+                              status.untracked.length > 0 ? h('span', { className: 'gg_wt_pill' }, fill(t('row.untracked'), { count: status.untracked.length })) : null)
+                            : h(Fragment, null,
+                              h(RefBadges, {
+                                commit,
+                                isDetachedHead,
+                                laneHex: laneColor(row.colorIndex),
+                                onRefContextMenu: openRefMenu,
+                                onTagClick: handleViewTag,
+                                t,
+                              }),
+                              h('span', { className: 'gg_subj', title: commit.subject },
+                                h(HighlightText, { text: commit.subject, matcher: searchMatcher })))),
+                        h('div', {
+                          className: 'gg_td gg_c_date',
+                          title: commit.isUncommitted ? '' : formatFullDate(commit.date),
+                        }, commit.isUncommitted ? '' : formatDate(t, commit.date, prefs.dateFormat)),
+                        h('div', {
+                          className: 'gg_td gg_c_author',
+                          title: commit.authorEmail ? `${commit.author} <${commit.authorEmail}>` : commit.author,
+                        }, commit.isUncommitted ? '*' : h(HighlightText, { text: commit.author, matcher: searchMatcher })),
+                        h('div', { className: 'gg_td gg_c_sha' },
+                          commit.isUncommitted
+                            ? h('span', { className: 'gg_muted' }, '*')
+                            : h(Fragment, null,
+                              h('code', { className: 'gg_sha_text' }, h(HighlightText, { text: commit.shortHash, matcher: searchMatcher })),
+                              h('button', {
+                                type: 'button',
+                                className: 'gg_sha_copy',
+                                title: t('menu.copyHash'),
+                                onClick: (e) => { e.stopPropagation(); handleCopy(commit.hash) },
+                              }, h(Icon, { name: 'copy', size: 11 })))))
 
-                graph?.hasMore
-                  ? h('div', { className: 'gg_more_wrap' },
-                    h('button', {
-                      type: 'button',
-                      className: 'gg_btn gg_btn_sm',
-                      disabled: loadingMore,
-                      onClick: () => void loadGraph(activeRepo, { append: true, skip: graph.commits.filter(c => !c.isStash).length }),
-                    }, loadingMore ? t('row.loadingMore') : t('row.loadMore')))
-                  : null)),
+                        if (!isExpanded) return rowEl
 
-          // Resizable splitter + Details Drawer
-          detailOpen
-            ? h(Fragment, null,
-              h('div', {
-                className: prefs.detailLayout === 'right' ? 'gg_splitter gg_splitter_v' : 'gg_splitter gg_splitter_h',
-                onMouseDown: startResize,
-              }),
-              h('div', {
-                className: 'gg_detail_pane',
-                style: prefs.detailLayout === 'right'
-                  ? { width: `${detailRatio}%` }
-                  : { height: `${detailRatio}%` },
-              },
-              h(DetailsDrawer, {
-                detailMode,
-                commitDetails,
-                compareData,
-                status,
-                selectedFile,
-                fileDiff,
-                diffLoading,
-                diffError,
-                prefs,
-                actionBusy,
-                onSelectFile: (file) => {
-                  if (detailMode === 'uncommitted') void loadFileDiff(file)
-                  else if (detailMode === 'compare' && compareData) void loadFileDiff(file, { compareFrom: compareData.from.hash, compareTo: compareData.to.hash })
-                  else if (commitDetails) void loadFileDiff(file, { hash: commitDetails.hash, isStash: commitDetails.isStash })
-                },
-                onLoadFullDiff: () => {
-                  if (!selectedFile) return
-                  if (detailMode === 'uncommitted') void loadFileDiff(selectedFile, { full: true })
-                  else if (detailMode === 'compare' && compareData) void loadFileDiff(selectedFile, { compareFrom: compareData.from.hash, compareTo: compareData.to.hash, full: true })
-                  else if (commitDetails) void loadFileDiff(selectedFile, { hash: commitDetails.hash, isStash: commitDetails.isStash, full: true })
-                },
-                onChangeDiffMode: diffMode => updatePrefs({ diffMode }),
-                onToggleFileView: () => updatePrefs({ fileView: prefs.fileView === 'tree' ? 'list' : 'tree' }),
-                onJumpToCommit: jumpToCommit,
-                onSwapCompare: () => { if (compareData) void openCompare(compareData.to.hash, compareData.from.hash) },
-                onClose: () => { setDetailMode(null); setCompareAnchor(null) },
-                onCopy: handleCopy,
-                onOpenFile: tabActions && typeof tabActions.openResource === 'function' ? handleOpenFileInDsh : null,
-                onQuickAction: (kind, target) => openDialogFor(kind, target),
-                onStage: params => void runAction('stage', params, t('wt.stage')),
-                onUnstage: params => void runAction('unstage', params, t('wt.unstage')),
-                onDiscard: (filePath, untracked) => openDialogFor('discard', { filePath, untracked }),
-                onCommit: params => runAction('commit', params, t('wt.commit')),
-                onOpenStashDialog: () => openDialogFor('stashCreate', {}),
-                t,
-              })))
-            : null),
+                        return h(Fragment, { key: commit.hash },
+                          rowEl,
+                          h('div', {
+                            className: 'gg_inline_row',
+                            'data-expanded-hash': commit.hash,
+                          },
+                          h('div', { className: 'gg_inline_gutter' },
+                            h(GraphContinuationCell, { rails: row.outgoingRails, graphWidth })),
+                          h('div', {
+                            className: detailMode === 'uncommitted' ? 'gg_inline_card gg_inline_card_wt' : 'gg_inline_card',
+                          },
+                          h(DetailsDrawer, {
+                            detailMode,
+                            commitDetails,
+                            compareData,
+                            status,
+                            prefs,
+                            actionBusy,
+                            onOpenFileDiff: openFileDiffTab,
+                            onToggleFileView: () => updatePrefs({ fileView: prefs.fileView === 'tree' ? 'list' : 'tree' }),
+                            onJumpToCommit: jumpToCommit,
+                            onSwapCompare: () => { if (compareData) void openCompare(compareData.to.hash, compareData.from.hash) },
+                            onClose: () => { setDetailMode(null); setCompareAnchor(null) },
+                            onCopy: handleCopy,
+                            onOpenFile: canOpenResource ? handleOpenFileInDsh : null,
+                            onQuickAction: (kind, target) => openDialogFor(kind, target),
+                            onStage: params => void runAction('stage', params, t('wt.stage')),
+                            onUnstage: params => void runAction('unstage', params, t('wt.unstage')),
+                            onDiscard: (filePath, untracked) => openDialogFor('discard', { filePath, untracked }),
+                            onCommit: params => runAction('commit', params, t('wt.commit')),
+                            onOpenStashDialog: () => openDialogFor('stashCreate', {}),
+                            t,
+                          }))))
+                      })),
+
+                  graph?.hasMore
+                    ? h('div', { className: 'gg_more_wrap' },
+                      h('button', {
+                        type: 'button',
+                        className: 'gg_btn gg_btn_sm',
+                        disabled: loadingMore,
+                        onClick: () => void loadGraph(activeRepo, { append: true, skip: graph.commits.filter(c => !c.isStash).length }),
+                      }, loadingMore ? t('row.loadingMore') : t('row.loadMore')))
+                    : null))),
 
         // 5. Overlays: Context Menu, Modal Dialog, Toast
         contextMenu ? h(ContextMenu, { menu: contextMenu, onClose: () => setContextMenu(null) }) : null,
@@ -3697,16 +4018,206 @@ window.__ModuleLoader__.load({
     }
 
     // -----------------------------------------------------------------------
+    // Independent Full-Page Diff Tab (defaults to Side-by-Side)
+    // -----------------------------------------------------------------------
+
+    function GitGraphDiffWorkspace({ address, cwd, sessionId, tabActions, openResourceFallback, t }) {
+      const target = useMemo(() => parseDiffAddress(address), [address])
+      const prefs = useSharedPrefs()
+      const initialSnapRef = useRef(undefined)
+      if (initialSnapRef.current === undefined) {
+        const savedPrefs = address ? diffTabPrefsCache.get(address) : null
+        const initContext = savedPrefs?.contextLines ?? 3
+        const initFull = savedPrefs?.full ?? false
+        const initKey = address ? diffCacheKey(address, initContext, initFull) : ''
+        const cachedDiff = initKey ? (diffViewCache.get(initKey) ?? null) : null
+        initialSnapRef.current = { initContext, initFull, initKey, cachedDiff }
+      }
+      const { initContext, initFull, initKey, cachedDiff } = initialSnapRef.current
+
+      const [contextLines, setContextLines] = useState(() => initContext)
+      const [full, setFull] = useState(() => initFull)
+      const [diff, setDiff] = useState(() => cachedDiff)
+      const [loading, setLoading] = useState(() => (cachedDiff === null))
+      const [error, setError] = useState(null)
+      const rootRef = useRef(null)
+      const reqSeq = useRef(0)
+      const prevAddressRef = useRef(address)
+      const loadedKeyRef = useRef(cachedDiff ? initKey : null)
+
+      // Only reset per-tab options when a mounted tab actually switches to a different address
+      useEffect(() => {
+        if (prevAddressRef.current === address) return
+        prevAddressRef.current = address
+        const saved = address ? diffTabPrefsCache.get(address) : null
+        setContextLines(saved?.contextLines ?? 3)
+        setFull(saved?.full ?? false)
+        loadedKeyRef.current = null
+      }, [address])
+
+      useEffect(() => {
+        if (!address) return
+        setBoundedCache(diffTabPrefsCache, address, { contextLines, full }, 80)
+      }, [address, contextLines, full])
+
+      const loadDiff = useCallback(async (opts = {}) => {
+        if (!target) {
+          setDiff(null)
+          setLoading(false)
+          setError(t('diff.invalidTarget'))
+          return
+        }
+        const nextContext = opts.contextLines ?? contextLines
+        const nextFull = opts.full ?? full
+        const key = diffCacheKey(address, nextContext, nextFull)
+        if (opts.force !== true) {
+          const cached = diffViewCache.get(key)
+          if (cached) {
+            loadedKeyRef.current = key
+            setDiff(cached)
+            setError(null)
+            setLoading(false)
+            return
+          }
+        }
+        const effectiveCwd = cwd || target.repoPath
+        const seq = reqSeq.current + 1
+        reqSeq.current = seq
+        setLoading(true)
+        setError(null)
+        try {
+          const payload = {
+            op: 'fileDiff',
+            cwd: effectiveCwd,
+            repoPath: target.repoPath,
+            filePath: target.filePath,
+            oldPath: target.oldPath || undefined,
+            contextLines: nextContext,
+            full: nextFull,
+          }
+          if (target.mode === 'working') {
+            payload.working = target.working
+          } else if (target.mode === 'compare') {
+            payload.fromHash = target.fromHash
+            payload.toHash = target.toHash
+          } else {
+            payload.hash = target.hash
+            payload.isStash = target.isStash === true
+          }
+          const res = await api(payload)
+          if (seq !== reqSeq.current) return
+          if (!(nextContext === 'all' && res.fullContext !== true)) {
+            setBoundedCache(diffViewCache, key, res, 80)
+          }
+          loadedKeyRef.current = key
+          setDiff(res)
+        } catch (err) {
+          if (seq !== reqSeq.current) return
+          setError(err instanceof Error ? err.message : String(err))
+          setDiff(null)
+        } finally {
+          if (seq === reqSeq.current) setLoading(false)
+        }
+      }, [address, contextLines, cwd, full, t, target])
+
+      const currentCacheKey = address ? diffCacheKey(address, contextLines, full) : ''
+      useEffect(() => {
+        if (!currentCacheKey) return
+        if (loadedKeyRef.current === currentCacheKey) return
+        void loadDiff()
+      }, [currentCacheKey, loadDiff])
+
+      const refreshDiff = useCallback(() => {
+        if (currentCacheKey) diffViewCache.delete(currentCacheKey)
+        loadedKeyRef.current = null
+        void loadDiff({ force: true })
+      }, [currentCacheKey, loadDiff])
+
+      useEffect(() => {
+        if (!tabActions || typeof tabActions.bindCommands !== 'function') return undefined
+        return tabActions.bindCommands({ refresh: refreshDiff })
+      }, [tabActions, refreshDiff])
+
+      const openFileInDsh = useCallback((relPath) => {
+        if (!target || !sessionId) return
+        const fileUri = sessionFileAddress(sessionId, joinRepoFile(target.repoPath, relPath))
+        if (tabActions && typeof tabActions.openResource === 'function') {
+          tabActions.openResource(fileUri)
+        } else if (typeof openResourceFallback === 'function') {
+          openResourceFallback(fileUri)
+        }
+      }, [openResourceFallback, sessionId, tabActions, target])
+
+      const canOpenFile = Boolean(sessionId && ((tabActions && typeof tabActions.openResource === 'function') || typeof openResourceFallback === 'function'))
+
+      const sideLabels = useMemo(() => {
+        if (!target) return { oldLabel: t('diff.oldSide'), newLabel: t('diff.newSide') }
+        if (target.mode === 'compare') {
+          return {
+            oldLabel: `${t('diff.oldSide')} (${target.fromHash.slice(0, 7)})`,
+            newLabel: `${t('diff.newSide')} (${target.toHash.slice(0, 7)})`,
+          }
+        }
+        if (target.mode === 'working') {
+          if (target.working === 'staged') {
+            return { oldLabel: 'HEAD', newLabel: t('diff.badge.staged') }
+          }
+          if (target.working === 'untracked') {
+            return { oldLabel: '∅', newLabel: t('diff.badge.untracked') }
+          }
+          return { oldLabel: 'Index', newLabel: t('diff.badge.working') }
+        }
+        const short = target.hash.slice(0, 7)
+        return {
+          oldLabel: `${t('diff.oldSide')} (${short}^)`,
+          newLabel: target.isStash ? `${t('diff.newSide')} (stash ${short})` : `${t('diff.newSide')} (${short})`,
+        }
+      }, [t, target])
+
+      if (!target) {
+        return h('div', { ref: rootRef, className: 'gg_root', 'data-plugin': 'git-graph-diff' },
+          h(StyleBridge, { rootRef }),
+          h('div', { className: 'gg_state_wrap' },
+            h('strong', { className: 'gg_state_title' }, t('diff.invalidTarget'))))
+      }
+
+      const fallbackPath = target.oldPath ? `${target.oldPath} → ${target.filePath}` : target.filePath
+
+      return h('div', { ref: rootRef, className: 'gg_root gg_diff_page', 'data-plugin': 'git-graph-diff' },
+        h(StyleBridge, { rootRef }),
+        h(DiffViewer, {
+          diff,
+          fallbackPath,
+          loading,
+          error,
+          diffMode: prefs.diffMode,
+          contextLines,
+          contextBadge: diffContextBadge(target, t),
+          oldLabel: sideLabels.oldLabel,
+          newLabel: sideLabels.newLabel,
+          onChangeDiffMode: diffMode => updateSharedPrefs({ diffMode }),
+          onChangeContextLines: (next) => {
+            setContextLines(next)
+            setFull(false)
+          },
+          onRefresh: refreshDiff,
+          onLoadFull: () => setFull(true),
+          onOpenFile: canOpenFile ? openFileInDsh : null,
+          t,
+        }))
+    }
+
+    // -----------------------------------------------------------------------
     // Right-Sidebar Tab Body, Tab Title, and Session Header Button
     // -----------------------------------------------------------------------
 
     function GitGraphTabBody(props) {
-      const { t, sessionId, useSessions, useTabInfo } = props
+      const { t, sessionId, useSessions, useTabInfo, openResourceFallback } = props
       const cwd = useSessionCwd(useSessions, sessionId)
       const tabInfo = typeof useTabInfo === 'function' ? useTabInfo() : null
       const tabActions = tabInfo?.tab?.actions ?? null
       return h(PaneErrorBoundary, { t },
-        h(GitGraphWorkspace, { cwd, sessionId, tabActions, t }))
+        h(GitGraphWorkspace, { cwd, sessionId, tabActions, openResourceFallback, t }))
     }
 
     function GitGraphTabTitle(props) {
@@ -3719,6 +4230,29 @@ window.__ModuleLoader__.load({
         h('span', { className: 'gg_tab_title_text' }, t('tab.title')),
         info?.branch ? h('span', { className: 'gg_tab_branch' }, info.branch) : null,
         (info?.totalChanges ?? 0) > 0 ? h('span', { className: 'gg_tab_dirty', 'aria-hidden': true }) : null)
+    }
+
+    function GitGraphDiffTabBody(props) {
+      const { t, sessionId, useSessions, useTabInfo, openResourceFallback } = props
+      const cwd = useSessionCwd(useSessions, sessionId)
+      const tabInfo = typeof useTabInfo === 'function' ? useTabInfo() : null
+      const tabActions = tabInfo?.tab?.actions ?? null
+      const address = tabInfo?.tab?.navigation?.address || tabInfo?.tab?.contentId || props.address || ''
+      return h(PaneErrorBoundary, { t },
+        h(GitGraphDiffWorkspace, { address, cwd, sessionId, tabActions, openResourceFallback, t }))
+    }
+
+    function GitGraphDiffTabTitle(props) {
+      const { t, useTabInfo } = props
+      const tabInfo = typeof useTabInfo === 'function' ? useTabInfo() : null
+      const address = tabInfo?.tab?.navigation?.address || tabInfo?.tab?.contentId || props.address || ''
+      const target = parseDiffAddress(address)
+      const name = target ? fileBaseName(target.filePath) : t('tab.title')
+      const badge = target ? diffContextBadge(target, t) : ''
+      return h('span', { className: 'gg_tab_title', title: target ? target.filePath : name },
+        h(Icon, { name: 'split', size: 13 }),
+        h('span', { className: 'gg_tab_title_text' }, name),
+        badge ? h('span', { className: 'gg_tab_branch' }, badge) : null)
     }
 
     let pendingOpenTimer = null
@@ -3980,7 +4514,7 @@ window.__ModuleLoader__.load({
   padding: 0 1px;
 }
 
-/* Split layout */
+/* Main body */
 .gg_body {
   flex: 1 1 auto;
   min-height: 0;
@@ -3988,7 +4522,6 @@ window.__ModuleLoader__.load({
   flex-direction: column;
   overflow: hidden;
 }
-.gg_body_right { flex-direction: row; }
 .gg_table_pane {
   flex: 1 1 auto;
   min-height: 0;
@@ -3997,24 +4530,6 @@ window.__ModuleLoader__.load({
   flex-direction: column;
   overflow: hidden;
 }
-.gg_body_bottom .gg_table_pane, .gg_body_bottom .gg_detail_pane { flex: none; }
-.gg_body_right .gg_table_pane, .gg_body_right .gg_detail_pane { flex: none; height: 100%; }
-.gg_detail_pane {
-  min-height: 0;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  background: var(--dsw-alias-bg-base);
-}
-.gg_splitter {
-  flex: none;
-  background: var(--dsw-alias-border-l2, var(--dsw-alias-border-l1));
-  transition: background 0.12s ease;
-}
-.gg_splitter:hover { background: var(--dsw-alias-state-business-primary, #3b82f6); }
-.gg_splitter_h { height: 4px; cursor: row-resize; }
-.gg_splitter_v { width: 4px; cursor: col-resize; }
 
 /* Commit Table */
 .gg_table_scroll {
@@ -4193,8 +4708,46 @@ window.__ModuleLoader__.load({
 
 .gg_more_wrap { display: flex; justify-content: center; padding: 10px; }
 
-/* Details Drawer */
-.gg_detail { display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; }
+/* Inline Accordion Details (expanded directly below the clicked commit row) */
+.gg_row.is-expanded {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 15%, transparent);
+}
+.gg_inline_row {
+  display: grid;
+  grid-template-columns: var(--gg-graph-w, 56px) minmax(0, 1fr);
+  align-items: stretch;
+  width: 100%;
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 2%, var(--dsw-alias-bg-base));
+}
+.gg_inline_gutter {
+  position: relative;
+  width: var(--gg-graph-w, 56px);
+  min-height: 100%;
+  overflow: visible;
+}
+.gg_svg_cont {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.gg_inline_card {
+  min-width: 0;
+  margin: 4px 10px 8px 0;
+  border: 1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1));
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-base);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  max-height: 380px;
+}
+.gg_inline_card_wt {
+  max-height: 440px;
+}
+.gg_detail { display: flex; flex-direction: column; max-height: inherit; min-height: 0; overflow: hidden; }
 .gg_detail_head {
   flex: none;
   display: flex;
@@ -4226,43 +4779,71 @@ window.__ModuleLoader__.load({
 }
 .gg_stats_inline { font-size: 11.5px; color: var(--dsw-alias-label-secondary); white-space: nowrap; margin-left: 4px; }
 
-.gg_detail_split {
+.gg_detail_body {
   flex: 1 1 auto;
   min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.gg_detail_col {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.gg_detail_info_files {
   display: grid;
-  grid-template-columns: minmax(210px, 34%) minmax(0, 1fr);
-  overflow: hidden;
+  grid-template-columns: minmax(220px, 42%) minmax(0, 1fr);
 }
-@container gg (max-width: 560px) {
-  .gg_detail_split { grid-template-columns: 1fr; grid-template-rows: minmax(120px, 42%) minmax(0, 1fr); }
-  .gg_detail_left { border-right: 0 !important; border-bottom: 1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1)); }
-}
-.gg_detail_left {
+.gg_detail_meta_pane {
   display: flex;
   flex-direction: column;
   min-height: 0;
   min-width: 0;
+  overflow-y: auto;
   border-right: 1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1));
-  overflow: hidden;
 }
-.gg_detail_right {
+.gg_detail_files_pane {
   display: flex;
   flex-direction: column;
   min-height: 0;
   min-width: 0;
   overflow: hidden;
+}
+@container gg (max-width: 600px) {
+  .gg_detail_info_files {
+    display: flex;
+    flex-direction: column;
+  }
+  .gg_detail_meta_pane {
+    flex: none;
+    max-height: 44%;
+    border-right: 0;
+    border-bottom: 1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1));
+  }
+  .gg_detail_files_pane {
+    flex: 1 1 auto;
+  }
+  .gg_diff_hint { display: none; }
 }
 
 .gg_meta_card {
-  flex: none;
-  padding: 7px 10px;
-  border-bottom: 1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1));
+  flex: 1 1 auto;
+  padding: 8px 10px;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
   font-size: 11.5px;
-  max-height: 150px;
-  overflow-y: auto;
+}
+.gg_diff_hint {
+  font-size: 11px;
+  color: var(--dsw-alias-label-caption, var(--dsw-alias-label-secondary));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .gg_meta_row { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
 .gg_meta_k { flex: none; width: 62px; color: var(--dsw-alias-label-secondary); font-size: 11px; }
@@ -4391,7 +4972,8 @@ window.__ModuleLoader__.load({
 }
 .gg_wt_row_acts { display: inline-flex; align-items: center; gap: 1px; }
 
-/* Diff Viewer */
+/* Diff Viewer (Standalone Independent Tab) */
+.gg_diff_page { height: 100%; }
 .gg_diff_wrap { display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; }
 .gg_diff_head {
   flex: none;
@@ -4399,13 +4981,24 @@ window.__ModuleLoader__.load({
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 4px 10px;
-  background: var(--dsw-alias-bg-layer-1);
+  min-height: 36px;
+  padding: 5px 10px;
+  background: var(--dsw-alias-bg-module-platform, var(--dsw-alias-bg-layer-1));
   border-bottom: 1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1));
+  flex-wrap: wrap;
+}
+.gg_diff_title_wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 200px;
+  overflow: hidden;
 }
 .gg_diff_path {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11.5px;
+  font-size: 12px;
+  font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -4416,7 +5009,7 @@ window.__ModuleLoader__.load({
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 4px 10px;
+  padding: 5px 10px;
   background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 12%, transparent);
   color: var(--dsw-alias-state-warn-primary, #d97706);
   font-size: 11.5px;
@@ -4426,9 +5019,30 @@ window.__ModuleLoader__.load({
   width: 100%;
   border-collapse: collapse;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 11.5px;
-  line-height: 18px;
+  font-size: 12px;
+  line-height: 19px;
   tab-size: 4;
+}
+.gg_diff_split { table-layout: fixed; }
+.gg_col_num { width: 48px; }
+.gg_col_code { width: calc(50% - 48px); }
+.gg_diff_sides {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+.gg_diff_side_th {
+  padding: 4px 10px;
+  text-align: left;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-secondary);
+  background: var(--dsw-alias-bg-module-platform, var(--dsw-alias-bg-layer-1));
+  border-bottom: 1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .gg_diff_hunk td {
   padding: 3px 10px;
@@ -4439,31 +5053,62 @@ window.__ModuleLoader__.load({
   border-bottom: 1px solid var(--dsw-alias-border-l1);
 }
 .gg_d_num {
-  width: 40px;
-  min-width: 36px;
-  padding: 0 6px;
+  width: 44px;
+  min-width: 40px;
+  padding: 0 7px;
   text-align: right;
   color: var(--dsw-alias-label-caption, var(--dsw-alias-label-secondary));
   user-select: none;
   vertical-align: top;
   border-right: 1px solid var(--dsw-alias-border-l1);
 }
-.gg_d_sign { width: 16px; text-align: center; user-select: none; vertical-align: top; }
+.gg_d_mid {
+  border-left: 1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1));
+}
+.gg_diff_row { height: 20px; }
+.gg_d_sign { width: 18px; text-align: center; user-select: none; vertical-align: top; }
 .gg_d_code { padding: 0 8px; white-space: pre; vertical-align: top; }
-.gg_diff_split .gg_d_code { width: 50%; white-space: pre-wrap; word-break: break-all; }
-.gg_d_add { background: color-mix(in srgb, #16a34a 14%, transparent); }
-.gg_d_add .gg_diff_inline { background: color-mix(in srgb, #16a34a 32%, transparent); border-radius: 2px; }
-.gg_d_del { background: color-mix(in srgb, #dc2626 14%, transparent); }
-.gg_d_del .gg_diff_inline { background: color-mix(in srgb, #dc2626 32%, transparent); border-radius: 2px; }
+.gg_diff_split .gg_d_code { white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; }
+.gg_d_add { background: var(--dsw-alias-file-diff-added-bg, color-mix(in srgb, #16a34a 14%, transparent)); }
+.gg_d_add .gg_diff_inline { background: color-mix(in srgb, var(--dsw-alias-file-diff-added-marker, #16a34a) 28%, transparent); border-radius: 2px; }
+.gg_d_del { background: var(--dsw-alias-file-diff-deleted-bg, color-mix(in srgb, #dc2626 14%, transparent)); }
+.gg_d_del .gg_diff_inline { background: color-mix(in srgb, var(--dsw-alias-file-diff-deleted-marker, #dc2626) 28%, transparent); border-radius: 2px; }
+.gg_d_num.gg_d_add {
+  background: var(--dsw-alias-file-diff-added-gutter, color-mix(in srgb, #16a34a 18%, transparent));
+  color: var(--dsw-alias-file-diff-added-marker, #16a34a);
+  box-shadow: inset 3px 0 0 var(--dsw-alias-file-diff-added-marker, #16a34a);
+}
+.gg_d_num.gg_d_del {
+  background: var(--dsw-alias-file-diff-deleted-gutter, color-mix(in srgb, #dc2626 18%, transparent));
+  color: var(--dsw-alias-file-diff-deleted-marker, #dc2626);
+  box-shadow: inset 3px 0 0 var(--dsw-alias-file-diff-deleted-marker, #dc2626);
+}
+.gg_diff_unified .gg_diff_row.gg_d_add .gg_d_num,
+.gg_diff_unified .gg_diff_row.gg_d_add .gg_d_sign {
+  background: var(--dsw-alias-file-diff-added-gutter, color-mix(in srgb, #16a34a 18%, transparent));
+  color: var(--dsw-alias-file-diff-added-marker, #16a34a);
+}
+.gg_diff_unified .gg_diff_row.gg_d_del .gg_d_num,
+.gg_diff_unified .gg_diff_row.gg_d_del .gg_d_sign {
+  background: var(--dsw-alias-file-diff-deleted-gutter, color-mix(in srgb, #dc2626 18%, transparent));
+  color: var(--dsw-alias-file-diff-deleted-marker, #dc2626);
+}
+.gg_diff_unified .gg_diff_row.gg_d_add .gg_d_num:first-child {
+  box-shadow: inset 3px 0 0 var(--dsw-alias-file-diff-added-marker, #16a34a);
+}
+.gg_diff_unified .gg_diff_row.gg_d_del .gg_d_num:first-child {
+  box-shadow: inset 3px 0 0 var(--dsw-alias-file-diff-deleted-marker, #dc2626);
+}
 .gg_d_meta { color: var(--dsw-alias-label-secondary); font-style: italic; }
-.gg_d_pad { background: color-mix(in srgb, var(--dsw-alias-label-primary) 3%, transparent); }
+.gg_d_pad { background: color-mix(in srgb, var(--dsw-alias-interactive-bg-hover, var(--dsw-alias-label-primary)) 35%, transparent); }
 .gg_diff_empty {
   flex: 1;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 8px;
-  padding: 24px;
+  padding: 28px;
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
   text-align: center;
@@ -4866,12 +5511,13 @@ window.__ModuleLoader__.load({
           return () => { style.remove() }
         }, 'git-graph: stylesheet')
 
-        // Wait for sidebarRightTabs before registering the tab definition so
-        // load order never drops the tab type.
+        // Wait for sidebarRightTabs before registering the tab definitions so
+        // load order never drops either tab type.
         ctx.inject(['sidebarRightTabs'], (scope) => {
           scope.effect(() => scope.sidebarRightTabs.register({
             id: TAB_ID,
             kind: TAB_KIND,
+            keepMounted: true,
             priority: 'extension',
             title: () => t('tab.title'),
             guide: [{
@@ -4882,12 +5528,30 @@ window.__ModuleLoader__.load({
               icon: GitGraphIcon,
             }],
           }), 'git-graph: right-sidebar tab type')
+
+          scope.effect(() => scope.sidebarRightTabs.register({
+            id: DIFF_TAB_ID,
+            kind: DIFF_TAB_KIND,
+            keepMounted: true,
+            priority: 'extension',
+            patterns: ['dsh-resource://git-graph-diff/**'],
+            canOpen: address => parseDiffAddress(address) !== undefined,
+            title: address => diffTabTitleText(parseDiffAddress(address), t),
+          }), 'git-graph: right-sidebar diff tab type')
         })
+
+        const openResourceFallback = (address) => {
+          const sidebar = ctx.get('sidebarRight')
+          if (sidebar && typeof sidebar.openResource === 'function') {
+            sidebar.openResource(address)
+          }
+        }
 
         ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
           name: 'sidebar.right.pane.tab',
           key: TAB_ID,
           locale: NS,
+          inject: () => ({ openResourceFallback }),
         }, GitGraphTabBody))
 
         ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register({
@@ -4895,6 +5559,19 @@ window.__ModuleLoader__.load({
           key: TAB_ID,
           locale: NS,
         }, GitGraphTabTitle))
+
+        ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+          name: 'sidebar.right.pane.tab',
+          key: DIFF_TAB_ID,
+          locale: NS,
+          inject: () => ({ openResourceFallback }),
+        }, GitGraphDiffTabBody))
+
+        ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register({
+          name: 'sidebar.right.pane.tab.title',
+          key: DIFF_TAB_ID,
+          locale: NS,
+        }, GitGraphDiffTabTitle))
 
         ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
           name: 'conversation.session.header.utilities',

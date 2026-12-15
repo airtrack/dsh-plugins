@@ -18,10 +18,10 @@ A DSH plugin bringing VS Code **Git Graph** functionality into every DSH session
 - **Filtering & Search**:
   - Multi-branch selector dropdown, remote/tag/stash visibility toggles.
   - Search bar (`Ctrl/⌘ + F`) across commit subjects, hashes, authors, emails, and ref names, with case-sensitive (`Aa`), regex (`.*`), match stepping (`↑`/`↓`), and **Filter** mode.
-- **Commit Details, Comparisons & Diff Viewer**:
-  - Click any commit to inspect metadata, clickable parent links, full message body, and changed files in **Tree** or **List** view.
+- **Inline Commit Details, Comparisons & Independent Diff Tabs**:
+  - Click any commit or **Uncommitted Changes** row to expand its details **inline directly beneath that row** (with continuous SVG graph lines flowing alongside it); click again to collapse, or click another row to switch (at most one expanded row at a time).
   - `Ctrl/⌘ + Click` or `Shift + Click` a second commit (or use the context menu) to **compare any two commits**.
-  - Built-in **Unified** and **Side-by-Side (Split)** diff viewer with inline character-level highlights, binary/truncation guards, and one-click **Open file in DSH**.
+  - Click any changed file (in Commit Details, Compare, or Uncommitted Changes) to open an **independent right-sidebar Diff tab** (`git-graph-diff`), defaulting to **Side-by-Side (Split)** view with **DSH's built-in Shiki syntax highlighting** (`@deepseek-ai/dsh-client-ui-primitives`), inline character-level highlights, configurable context lines (`3` / `10` / `25` / **Full file**), Unified toggle, binary/truncation guards, and one-click **Open file in DSH**. Both Git Graph and Diff tabs stay mounted and cached across tab switches so your selected commit, file list, and scroll state are preserved until you explicitly refresh.
 - **Uncommitted Changes (Working Tree)**:
   - Inspect Staged, Unstaged, Untracked, and Merge Conflict files with live diffs.
   - Stage / Unstage individual files or all, Discard changes, Stash changes, and Commit (with Amend support).
