@@ -8,6 +8,7 @@ import {
   type CSSProperties,
 } from 'react';
 import { ApiError, buildStreamUrl, buildSubtitleUrl, fetchProbe } from '../api/client';
+import { normalizeAbLoops, resolveAbLoopTarget, type AbLoopSelection } from '../player/abloop';
 import { browserCanPlayType } from '../player/capabilities';
 import {
   computeNormalizedAxisProgress,
@@ -31,6 +32,7 @@ import {
   PauseIcon,
   PipIcon,
   PlayIcon,
+  RepeatIcon,
   SeekBack10Icon,
   SeekForward10Icon,
   SidebarIcon,
@@ -52,6 +54,8 @@ interface VideoPlayerProps {
 
 const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 const AUTOPLAY_STORAGE_KEY = 'mplayer_autoplay_next_v1';
+type LoopMode = 'off' | 'file' | 'ab';
+type LoopChoice = 'off' | 'file' | 'all' | number;
 
 function readStoredAutoPlayNext(): boolean {
   try {
@@ -110,6 +114,7 @@ export function VideoPlayer({
   const singleTapTimer = useRef<number | null>(null);
   const orientationLockedByUsRef = useRef<boolean>(false);
   const orientationVerifyTimerRef = useRef<number | null>(null);
+  const menusWereOpenRef = useRef(false);
 
   const [probe, setProbe] = useState<ProbeResponse | null>(null);
   const [probeLoading, setProbeLoading] = useState(true);
@@ -144,6 +149,9 @@ export function VideoPlayer({
   const [autoPlayNext, setAutoPlayNext] = useState<boolean>(() => readStoredAutoPlayNext());
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [scrubPreviewTime, setScrubPreviewTime] = useState<number | null>(null);
+  const [loopMode, setLoopMode] = useState<LoopMode>('off');
+  const [abSelection, setAbSelection] = useState<AbLoopSelection>('all');
+  const [showLoopMenu, setShowLoopMenu] = useState(false);
 
   const handleAutoPlayNextChange = useCallback((checked: boolean) => {
     setAutoPlayNext(checked);
@@ -182,6 +190,9 @@ export function VideoPlayer({
     setVideoSize(null);
     setShowSpeedMenu(false);
     setShowSubMenu(false);
+    setShowLoopMenu(false);
+    setLoopMode('off');
+    setAbSelection('all');
 
     fetchProbe(rootId, filePath, controller.signal)
       .then((res) => {
@@ -209,6 +220,28 @@ export function VideoPlayer({
     probe && probe.file.rootId === rootId && probe.file.path === filePath,
   );
 
+  const abSegments = useMemo(
+    () => normalizeAbLoops(isProbeCurrent ? probe?.abLoop?.loops : null, duration),
+    [isProbeCurrent, probe, duration],
+  );
+
+  const abLoopSidecarName = useMemo(() => {
+    if (!isProbeCurrent || !probe) return null;
+    const name = probe.file.name;
+    const dot = name.lastIndexOf('.');
+    return `${dot > 0 ? name.slice(0, dot) : name}.abloop.json`;
+  }, [isProbeCurrent, probe]);
+
+  // Keep the A-B selection valid as ranges load or get clamped to the real duration.
+  useEffect(() => {
+    if (loopMode === 'ab' && abSegments.length === 0) {
+      setLoopMode('off');
+    }
+    if (abSelection !== 'all' && abSelection >= abSegments.length) {
+      setAbSelection('all');
+    }
+  }, [abSegments, abSelection, loopMode]);
+
   const plan = useMemo(() => {
     if (!probe || !isProbeCurrent) return null;
     return selectPlaybackPlan(probe, browserCanPlayType);
@@ -227,8 +260,10 @@ export function VideoPlayer({
 
   const streamUrl = useMemo(() => {
     if (!shouldMountVideo) return '';
-    return buildStreamUrl(rootId, filePath, effectiveCompat);
-  }, [shouldMountVideo, rootId, filePath, effectiveCompat]);
+    const cacheVersion =
+      isProbeCurrent && probe ? `${Math.floor(probe.file.mtimeMs)}-${probe.file.size}` : undefined;
+    return buildStreamUrl(rootId, filePath, effectiveCompat, cacheVersion);
+  }, [shouldMountVideo, rootId, filePath, effectiveCompat, isProbeCurrent, probe]);
 
   const activeSubUrl = useMemo(() => {
     if (!activeSubtitlePath) return null;
@@ -252,11 +287,91 @@ export function VideoPlayer({
     setControlsVisible(true);
     hideControlsTimer.current = window.setTimeout(() => {
       const video = videoRef.current;
-      if (video && !video.paused && !showSpeedMenu && !showSubMenu) {
+      if (video && !video.paused && !showSpeedMenu && !showSubMenu && !showLoopMenu) {
         setControlsVisible(false);
       }
     }, 3000);
-  }, [showSpeedMenu, showSubMenu]);
+  }, [showLoopMenu, showSpeedMenu, showSubMenu]);
+
+  // An open menu must keep the HUD mounted and visible regardless of its idle timer.
+  useEffect(() => {
+    if (showLoopMenu || showSpeedMenu || showSubMenu) {
+      menusWereOpenRef.current = true;
+      if (hideControlsTimer.current) {
+        window.clearTimeout(hideControlsTimer.current);
+        hideControlsTimer.current = null;
+      }
+      setControlsVisible(true);
+      return;
+    }
+    if (!menusWereOpenRef.current) return;
+    menusWereOpenRef.current = false;
+    scheduleHideControls();
+  }, [scheduleHideControls, showLoopMenu, showSpeedMenu, showSubMenu]);
+
+  // A-B boundaries are checked every animation frame while playing so the loop
+  // reacts within ~16ms instead of the coarser `timeupdate` cadence.
+  useEffect(() => {
+    if (!isPlaying || loopMode !== 'ab' || abSegments.length === 0) return;
+    let frame = 0;
+    const tick = () => {
+      const video = videoRef.current;
+      if (video && !video.paused && !video.seeking) {
+        const target = resolveAbLoopTarget(video.currentTime, abSegments, abSelection);
+        if (target !== null) {
+          video.currentTime = target;
+          setCurrentTime(target);
+        }
+      }
+      frame = window.requestAnimationFrame(tick);
+    };
+    frame = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(frame);
+  }, [abSelection, abSegments, isPlaying, loopMode]);
+
+  const handleLoopChoice = useCallback(
+    (choice: LoopChoice) => {
+      setShowLoopMenu(false);
+      setShowSpeedMenu(false);
+      setShowSubMenu(false);
+
+      if (choice === 'off') {
+        setLoopMode('off');
+        showOsd('循环播放已关闭');
+        scheduleHideControls();
+        return;
+      }
+      if (choice === 'file') {
+        setLoopMode('file');
+        showOsd('单文件循环播放');
+        scheduleHideControls();
+        return;
+      }
+      if (abSegments.length === 0) return;
+
+      const selectedIndex = choice === 'all' ? 0 : choice;
+      const target = abSegments[selectedIndex];
+      if (!target) return;
+
+      setLoopMode('ab');
+      setAbSelection(choice === 'all' ? 'all' : selectedIndex);
+      const video = videoRef.current;
+      if (video) {
+        const limit =
+          Number.isFinite(video.duration) && video.duration > 0 ? video.duration : target.start;
+        const seekTarget = Math.min(target.start, limit);
+        video.currentTime = seekTarget;
+        setCurrentTime(seekTarget);
+      }
+      showOsd(
+        choice === 'all'
+          ? `A-B 全部区间循环（${abSegments.length} 段）`
+          : `A-B 区间 ${selectedIndex + 1} 循环`,
+      );
+      scheduleHideControls();
+    },
+    [abSegments, scheduleHideControls, showOsd],
+  );
 
   const isFullscreen = isNativeFullscreen || isPseudoFullscreen;
   const isShowingOverlay = Boolean(
@@ -478,6 +593,21 @@ export function VideoPlayer({
     }
     scheduleHideControls();
   }, [scheduleHideControls]);
+
+  const restartPlayback = useCallback(
+    (targetTime: number) => {
+      const video = videoRef.current;
+      if (!video) return;
+      video.currentTime = targetTime;
+      setCurrentTime(targetTime);
+      void video.play().catch(() => {
+        setIsPlaying(false);
+        setControlsVisible(true);
+      });
+      scheduleHideControls();
+    },
+    [scheduleHideControls],
+  );
 
   const seekBy = useCallback(
     (delta: number) => {
@@ -763,6 +893,7 @@ export function VideoPlayer({
     if ((e.target as HTMLElement).closest('.player-hud, .player-overlay-card')) return;
     setShowSpeedMenu(false);
     setShowSubMenu(false);
+    setShowLoopMenu(false);
 
     const rect = e.currentTarget.getBoundingClientRect();
     const zone = resolveTapSeekZone(e.clientX, e.clientY, rect, isCssRotated);
@@ -846,6 +977,14 @@ export function VideoPlayer({
 
   const videoTrack = probe?.media.videoTracks[0];
   const audioTrack = probe?.media.audioTracks[0];
+  const activeLoopLabel =
+    loopMode === 'file'
+      ? '单文件循环'
+      : loopMode === 'ab' && abSegments.length > 0
+        ? abSelection === 'all'
+          ? 'A-B 全部区间'
+          : `A-B 区间 ${abSelection + 1}`
+        : null;
   const stageStyle =
     isCssRotated && stageBoxSize
       ? ({
@@ -868,7 +1007,9 @@ export function VideoPlayer({
           style={stageStyle}
           onMouseMove={() => scheduleHideControls()}
           onMouseLeave={() => {
-            if (isPlaying && !showSpeedMenu && !showSubMenu) setControlsVisible(false);
+            if (isPlaying && !showSpeedMenu && !showSubMenu && !showLoopMenu) {
+              setControlsVisible(false);
+            }
           }}
           onClick={handleSurfaceClick}
         >
@@ -985,6 +1126,23 @@ export function VideoPlayer({
                 }}
                 onEnded={(e) => {
                   if (e.currentTarget !== videoRef.current) return;
+                  if (loopMode === 'file') {
+                    restartPlayback(0);
+                    return;
+                  }
+                  if (loopMode === 'ab' && abSegments.length > 0) {
+                    const target = resolveAbLoopTarget(
+                      Number.isFinite(e.currentTarget.duration)
+                        ? e.currentTarget.duration
+                        : e.currentTarget.currentTime,
+                      abSegments,
+                      abSelection,
+                    );
+                    if (target !== null) {
+                      restartPlayback(target);
+                      return;
+                    }
+                  }
                   setIsPlaying(false);
                   setControlsVisible(true);
                   if (autoPlayNext && nextSibling) {
@@ -1125,6 +1283,80 @@ export function VideoPlayer({
                   </div>
 
                   <div className="hud-top-actions">
+                    {/* Loop Menu */}
+                    <div className="popover-anchor">
+                      <button
+                        type="button"
+                        className={`hud-btn ${loopMode !== 'off' ? 'accent' : ''}`}
+                        onClick={() => {
+                          setShowLoopMenu((v) => !v);
+                          setShowSpeedMenu(false);
+                          setShowSubMenu(false);
+                        }}
+                        title={activeLoopLabel ? `循环播放：${activeLoopLabel}` : '循环播放'}
+                        aria-label="循环播放"
+                        aria-haspopup="menu"
+                        aria-expanded={showLoopMenu}
+                      >
+                        <RepeatIcon size={18} />
+                      </button>
+                      {showLoopMenu && (
+                        <div className="hud-popover wide drop-down loop-popover">
+                          <div className="popover-heading">循环播放</div>
+                          <button
+                            type="button"
+                            className={`popover-item ${loopMode === 'off' ? 'active' : ''}`}
+                            onClick={() => handleLoopChoice('off')}
+                          >
+                            <span>不循环</span>
+                          </button>
+                          <button
+                            type="button"
+                            className={`popover-item ${loopMode === 'file' ? 'active' : ''}`}
+                            onClick={() => handleLoopChoice('file')}
+                          >
+                            <span>单文件循环</span>
+                          </button>
+
+                          {abSegments.length > 0 ? (
+                            <>
+                              <div className="popover-heading">A-B 区间</div>
+                              <button
+                                type="button"
+                                className={`popover-item ${
+                                  loopMode === 'ab' && abSelection === 'all' ? 'active' : ''
+                                }`}
+                                onClick={() => handleLoopChoice('all')}
+                              >
+                                <span>A-B 所有区间循环</span>
+                                <span className="mono muted-text">{abSegments.length} 段</span>
+                              </button>
+                              {abSegments.map((segment, index) => (
+                                <button
+                                  key={`${index}-${segment.start}-${segment.end}`}
+                                  type="button"
+                                  className={`popover-item ${
+                                    loopMode === 'ab' && abSelection === index ? 'active' : ''
+                                  }`}
+                                  onClick={() => handleLoopChoice(index)}
+                                >
+                                  <span>区间 {index + 1}</span>
+                                  <span className="mono muted-text">
+                                    {formatDuration(segment.start)}–
+                                    {formatDuration(segment.end)}
+                                  </span>
+                                </button>
+                              ))}
+                            </>
+                          ) : (
+                            <div className="popover-hint">
+                              同目录未找到 {abLoopSidecarName ?? '*.abloop.json'}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
                     <button
                       type="button"
                       className="hud-btn"
@@ -1170,6 +1402,28 @@ export function VideoPlayer({
                     <div className="scrub-rail">
                       <div className="scrub-buffered" style={{ width: `${bufferedPct}%` }} />
                       <div className="scrub-played" style={{ width: `${playedPct}%` }} />
+                      {duration > 0 &&
+                        abSegments.map((segment, index) => {
+                          const left = (segment.start / duration) * 100;
+                          const rawWidth = ((segment.end - segment.start) / duration) * 100;
+                          const width = Math.min(
+                            Math.max(0, 100 - left),
+                            Math.max(0.35, rawWidth),
+                          );
+                          const selected =
+                            loopMode === 'ab' &&
+                            (abSelection === 'all' || abSelection === index);
+                          return (
+                            <div
+                              key={`${index}-${segment.start}-${segment.end}`}
+                              className={`scrub-ab-range ${selected ? 'selected' : ''}`}
+                              style={{ left: `${left}%`, width: `${width}%` }}
+                              title={`A-B 区间 ${index + 1}：${formatDuration(
+                                segment.start,
+                              )} – ${formatDuration(segment.end)}`}
+                            />
+                          );
+                        })}
                       <div className="scrub-thumb" style={{ left: `${playedPct}%` }} />
                     </div>
                   </div>
@@ -1270,6 +1524,7 @@ export function VideoPlayer({
                           onClick={() => {
                             setShowSpeedMenu((v) => !v);
                             setShowSubMenu(false);
+                            setShowLoopMenu(false);
                           }}
                           title="播放倍速 ([ / ])"
                         >
@@ -1300,6 +1555,7 @@ export function VideoPlayer({
                             onClick={() => {
                               setShowSubMenu((v) => !v);
                               setShowSpeedMenu(false);
+                              setShowLoopMenu(false);
                             }}
                             title="字幕轨道"
                             aria-label="Subtitles"
@@ -1389,6 +1645,15 @@ export function VideoPlayer({
                   </span>
                 )}
                 <span className="meta-pill">{formatBytes(probe.file.size)}</span>
+                {abSegments.length > 0 && loopMode !== 'ab' && (
+                  <span
+                    className="meta-pill"
+                    title={`同目录发现 ${abLoopSidecarName ?? 'A-B 区间文件'}，可在循环菜单中开启`}
+                  >
+                    A-B ×{abSegments.length}
+                  </span>
+                )}
+                {activeLoopLabel && <span className="meta-pill loop-active">{activeLoopLabel}</span>}
                 {plan && (
                   <span className={`pill pill-${effectiveCompat === 'hvc1' ? 'native-hev1-compat' : plan.mode}`}>
                     {effectiveCompat === 'hvc1' ? 'HEV1→HVC1 兼容直出' : plan.label}

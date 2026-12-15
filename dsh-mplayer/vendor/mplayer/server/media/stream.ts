@@ -140,9 +140,18 @@ export function streamMediaFile(
     mtimeMs: number;
     mimeType: string;
     patchOffsets?: readonly number[];
+    /** Freshness lifetime advertised to browsers; defaults to one hour. */
+    cacheMaxAgeSeconds?: number;
   },
 ): void {
-  const { filePath, fileSize, mtimeMs, mimeType, patchOffsets = [] } = options;
+  const {
+    filePath,
+    fileSize,
+    mtimeMs,
+    mimeType,
+    patchOffsets = [],
+    cacheMaxAgeSeconds = 3600,
+  } = options;
   const patchTag = patchOffsets.length > 0 ? '-hvc1' : '';
   // Strong ETag is required for RFC-compliant 206 Partial Content / If-Range validation (iOS AVFoundation).
   const etag = `"${fileSize}-${Math.floor(mtimeMs)}${patchTag}"`;
@@ -152,7 +161,10 @@ export function streamMediaFile(
   res.setHeader('ETag', etag);
   res.setHeader('Last-Modified', new Date(mtimeMs).toUTCString());
   // Allow AVFoundation range caching while preventing reverse proxies from transforming binary media streams.
-  res.setHeader('Cache-Control', 'private, max-age=3600, no-transform');
+  res.setHeader(
+    'Cache-Control',
+    `private, max-age=${Math.max(0, Math.floor(cacheMaxAgeSeconds))}, no-transform`,
+  );
   res.setHeader('X-Accel-Buffering', 'no');
 
   const rangeHeader = req.headers.range;

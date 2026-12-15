@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "mplayer 媒体库",
-    "description": "在 DSH 侧边栏中浏览本机目录与挂载盘，并用 HTTP Range 原生流播视频，支持 HEVC hev1/hvc1 无损修正和同目录字幕。点击左侧的 mplayer 进入。mplayer 的接口运行在 DSH Host 进程内（/plugin-mplayer），因此面板只能在 DSH 运行时使用；文件列表、主题偏好和自动连播设置都留在本机，不会进入模型上下文。"
+    "description": "在 DSH 侧边栏中浏览本机目录与挂载盘，并用 HTTP Range 原生流播视频，支持 HEVC hev1/hvc1 无损修正、同目录字幕以及单文件 / A-B 区间循环播放。点击左侧的 mplayer 进入。mplayer 的接口运行在 DSH Host 进程内（/plugin-mplayer），因此面板只能在 DSH 运行时使用；文件列表、主题偏好和自动连播设置都留在本机，不会进入模型上下文。"
   }
 }

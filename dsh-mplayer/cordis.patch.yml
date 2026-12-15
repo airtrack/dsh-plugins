@@ -8,4 +8,5 @@
       #     - name: NAS
       #       path: /Volumes/NAS/movies
       #   discoverVolumes: true            # mounted-drive discovery; MPLAYER_NO_VOLUMES=1 disables
+      #   mediaCacheDays: 7                # stream browser-cache days (0 disables); MPLAYER_MEDIA_CACHE_DAYS otherwise
       config: {}

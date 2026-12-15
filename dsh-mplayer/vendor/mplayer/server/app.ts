@@ -142,6 +142,7 @@ export function createApp(config: ServerConfig): {
         },
         siblings: siblingInfo.siblings,
         subtitles: siblingInfo.subtitles,
+        abLoop: siblingInfo.abLoop,
       });
     } catch (err) {
       next(err);
@@ -185,6 +186,7 @@ export function createApp(config: ServerConfig): {
         mtimeMs: resolved.stat.mtimeMs,
         mimeType: media.mime,
         patchOffsets,
+        cacheMaxAgeSeconds: config.mediaCacheSeconds,
       });
     } catch (err) {
       next(err);

@@ -46,12 +46,23 @@ function normalizeMounts(value: unknown): CustomMountConfig[] | undefined {
   return mounts
 }
 
+const MAX_MEDIA_CACHE_DAYS = 3650
+
 function isDirectory(target: string): boolean {
   try {
     return fs.statSync(target).isDirectory()
   } catch {
     return false
   }
+}
+
+function resolveMediaCacheSeconds(value: unknown, fallbackSeconds: number): number {
+  if (value === undefined || value === null) return fallbackSeconds
+  if (typeof value === 'string' && value.trim() === '') return fallbackSeconds
+  if (typeof value !== 'number' && typeof value !== 'string') return fallbackSeconds
+  const days = Number(value)
+  if (!Number.isFinite(days) || days < 0) return fallbackSeconds
+  return Math.round(Math.min(days, MAX_MEDIA_CACHE_DAYS) * 86400)
 }
 
 /** Builds the mplayer server config from env plus the plugin's row config. */
@@ -71,6 +82,10 @@ function resolveConfig(config: any): ServerConfig {
   const extraMounts = normalizeMounts(config?.mounts) ?? base.extraMounts
   const discoverVolumes =
     typeof config?.discoverVolumes === 'boolean' ? config.discoverVolumes : base.discoverVolumes
+  const mediaCacheSeconds = resolveMediaCacheSeconds(
+    config?.mediaCacheDays,
+    base.mediaCacheSeconds,
+  )
 
   return {
     host: '127.0.0.1',
@@ -80,6 +95,7 @@ function resolveConfig(config: any): ServerConfig {
     extraMounts,
     // DSH's client bundle renders the UI; never serve mplayer's static build.
     staticDir: '',
+    mediaCacheSeconds,
   }
 }
 

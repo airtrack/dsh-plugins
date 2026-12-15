@@ -90,12 +90,18 @@ export function buildStreamUrl(
   root: string,
   filePath: string,
   compat: 'none' | 'hvc1' = 'none',
+  cacheVersion?: string,
 ): string {
   const qs = new URLSearchParams();
   qs.set('root', root);
   qs.set('path', filePath);
   if (compat === 'hvc1') {
     qs.set('compat', 'hvc1');
+  }
+  // Version the media URL by size + mtime so a long-lived HTTP cache is
+  // invalidated as soon as the file on disk changes.
+  if (cacheVersion) {
+    qs.set('v', cacheVersion);
   }
   return apiUrl(`api/stream?${qs.toString()}`);
 }

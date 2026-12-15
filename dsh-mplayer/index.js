@@ -24737,6 +24737,35 @@ import path4 from "node:path";
 import fs2 from "node:fs/promises";
 import path3 from "node:path";
 
+// vendor/mplayer/server/media/abloop.ts
+var SUPPORTED_VERSION = 1;
+var MAX_AB_LOOPS = 500;
+function parseAbLoopJson(text) {
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const record = raw;
+  if (record.version !== SUPPORTED_VERSION) return null;
+  if (!Array.isArray(record.loops)) return null;
+  const loops = [];
+  for (const item of record.loops) {
+    if (loops.length >= MAX_AB_LOOPS) break;
+    if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+    const { start, end } = item;
+    if (typeof start !== "number" || typeof end !== "number") continue;
+    if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+    if (start < 0 || end <= start) continue;
+    loops.push({ start, end });
+  }
+  if (loops.length === 0) return null;
+  loops.sort((a, b) => a.start - b.start || a.end - b.end);
+  return { version: SUPPORTED_VERSION, loops };
+}
+
 // vendor/mplayer/server/fs/mediaTypes.ts
 import path from "node:path";
 var VIDEO_TYPES = {
@@ -25069,6 +25098,7 @@ var RootRegistry = class {
 };
 
 // vendor/mplayer/server/fs/browser.ts
+var MAX_AB_LOOP_FILE_BYTES = 1024 * 1024;
 var naturalCollator = new Intl.Collator(void 0, {
   numeric: true,
   sensitivity: "base"
@@ -25198,7 +25228,21 @@ async function findSiblingMedia(registry, rootId, videoRelativePath) {
     if (a.autoMatch !== b.autoMatch) return a.autoMatch ? -1 : 1;
     return naturalCollator.compare(a.name, b.name);
   });
-  return { siblings, subtitles };
+  const abLoopName = `${videoName.slice(0, videoName.length - videoExt.length)}.abloop.json`;
+  const abLoopEntry = listing.entries.find((entry) => entry.name === abLoopName) ?? listing.entries.find((entry) => entry.name.toLowerCase() === abLoopName.toLowerCase());
+  let abLoop = null;
+  if (abLoopEntry) {
+    try {
+      const resolved = await registry.resolveSafePath(rootId, abLoopEntry.path);
+      if (resolved.stat.isFile() && resolved.stat.size <= MAX_AB_LOOP_FILE_BYTES) {
+        const text = await fs2.readFile(resolved.realPath, "utf8");
+        abLoop = parseAbLoopJson(text);
+      }
+    } catch {
+      abLoop = null;
+    }
+  }
+  return { siblings, subtitles, abLoop };
 }
 
 // vendor/mplayer/server/media/capabilities.ts
@@ -25906,14 +25950,24 @@ function isIfRangeSatisfied(ifRangeHeader, strongEtag, mtimeMs) {
   return headerDateMs >= resourceSecMs;
 }
 function streamMediaFile(req, res, options) {
-  const { filePath, fileSize, mtimeMs, mimeType, patchOffsets = [] } = options;
+  const {
+    filePath,
+    fileSize,
+    mtimeMs,
+    mimeType,
+    patchOffsets = [],
+    cacheMaxAgeSeconds = 3600
+  } = options;
   const patchTag = patchOffsets.length > 0 ? "-hvc1" : "";
   const etag = `"${fileSize}-${Math.floor(mtimeMs)}${patchTag}"`;
   res.setHeader("Content-Type", mimeType);
   res.setHeader("Accept-Ranges", "bytes");
   res.setHeader("ETag", etag);
   res.setHeader("Last-Modified", new Date(mtimeMs).toUTCString());
-  res.setHeader("Cache-Control", "private, max-age=3600, no-transform");
+  res.setHeader(
+    "Cache-Control",
+    `private, max-age=${Math.max(0, Math.floor(cacheMaxAgeSeconds))}, no-transform`
+  );
   res.setHeader("X-Accel-Buffering", "no");
   const rangeHeader = req.headers.range;
   const ifRangeHeader = typeof req.headers["if-range"] === "string" ? req.headers["if-range"] : void 0;
@@ -26118,7 +26172,8 @@ function createApp(config) {
           hev1PatchCount: probe.hev1PatchOffsets.length
         },
         siblings: siblingInfo.siblings,
-        subtitles: siblingInfo.subtitles
+        subtitles: siblingInfo.subtitles,
+        abLoop: siblingInfo.abLoop
       });
     } catch (err) {
       next(err);
@@ -26156,7 +26211,8 @@ function createApp(config) {
         fileSize: resolved.stat.size,
         mtimeMs: resolved.stat.mtimeMs,
         mimeType: media.mime,
-        patchOffsets
+        patchOffsets,
+        cacheMaxAgeSeconds: config.mediaCacheSeconds
       });
     } catch (err) {
       next(err);
@@ -26218,6 +26274,14 @@ function createApp(config) {
 // vendor/mplayer/server/config.ts
 import os3 from "node:os";
 import path5 from "node:path";
+var DEFAULT_MEDIA_CACHE_DAYS = 7;
+var MAX_MEDIA_CACHE_DAYS = 3650;
+function parseMediaCacheDays(raw, fallbackDays) {
+  if (raw === void 0 || raw.trim() === "") return fallbackDays;
+  const days = Number(raw);
+  if (!Number.isFinite(days) || days < 0) return fallbackDays;
+  return Math.min(days, MAX_MEDIA_CACHE_DAYS);
+}
 function parseMountSpec(spec) {
   const trimmed = spec.trim();
   if (!trimmed) return null;
@@ -26239,6 +26303,7 @@ function parseConfig(argv = process.argv.slice(2), env = process.env) {
   let rootDir = path5.resolve(env.MPLAYER_ROOT || os3.homedir());
   let discoverVolumes = env.MPLAYER_NO_VOLUMES !== "1" && env.MPLAYER_NO_VOLUMES !== "true";
   const extraMounts = [];
+  let mediaCacheDays = parseMediaCacheDays(env.MPLAYER_MEDIA_CACHE_DAYS, DEFAULT_MEDIA_CACHE_DAYS);
   if (env.MPLAYER_MOUNTS) {
     const sep = process.platform === "win32" ? ";" : ":";
     for (const part of env.MPLAYER_MOUNTS.split(sep)) {
@@ -26260,6 +26325,8 @@ function parseConfig(argv = process.argv.slice(2), env = process.env) {
     } else if ((arg === "--mount" || arg === "-m") && argv[i + 1]) {
       const parsed = parseMountSpec(argv[++i]);
       if (parsed) extraMounts.push(parsed);
+    } else if (arg === "--media-cache-days" && argv[i + 1]) {
+      mediaCacheDays = parseMediaCacheDays(argv[++i], DEFAULT_MEDIA_CACHE_DAYS);
     } else if (arg === "--no-volumes") {
       discoverVolumes = false;
     } else if (arg === "--help" || arg === "-h") {
@@ -26274,7 +26341,8 @@ function parseConfig(argv = process.argv.slice(2), env = process.env) {
     rootDir,
     discoverVolumes,
     extraMounts,
-    staticDir
+    staticDir,
+    mediaCacheSeconds: Math.round(mediaCacheDays * 86400)
   };
 }
 function printHelp() {
@@ -26288,6 +26356,8 @@ Options:
       --host <host>       Bind address (default: 0.0.0.0, env: MPLAYER_HOST)
   -r, --root <dir>        Primary root directory (default: $HOME, env: MPLAYER_ROOT)
   -m, --mount <spec>      Add extra mount shortcut: /path or Name=/path (repeatable, env: MPLAYER_MOUNTS)
+      --media-cache-days <days>
+                         Browser cache lifetime for streamed media (default: 7, env: MPLAYER_MEDIA_CACHE_DAYS)
       --no-volumes        Disable automatic mounted drive discovery (env: MPLAYER_NO_VOLUMES=1)
   -h, --help              Show this help
 `);
@@ -26317,6 +26387,7 @@ function normalizeMounts(value) {
   }
   return mounts;
 }
+var MAX_MEDIA_CACHE_DAYS2 = 3650;
 function isDirectory(target) {
   try {
     return fs7.statSync(target).isDirectory();
@@ -26324,12 +26395,24 @@ function isDirectory(target) {
     return false;
   }
 }
+function resolveMediaCacheSeconds(value, fallbackSeconds) {
+  if (value === void 0 || value === null) return fallbackSeconds;
+  if (typeof value === "string" && value.trim() === "") return fallbackSeconds;
+  if (typeof value !== "number" && typeof value !== "string") return fallbackSeconds;
+  const days = Number(value);
+  if (!Number.isFinite(days) || days < 0) return fallbackSeconds;
+  return Math.round(Math.min(days, MAX_MEDIA_CACHE_DAYS2) * 86400);
+}
 function resolveConfig(config) {
   const base = parseConfig([], process.env);
   const requestedRoot = typeof config?.root === "string" && config.root.trim() !== "" ? path6.resolve(config.root.trim()) : base.rootDir;
   const root = isDirectory(requestedRoot) ? requestedRoot : isDirectory(base.rootDir) ? base.rootDir : os4.homedir();
   const extraMounts = normalizeMounts(config?.mounts) ?? base.extraMounts;
   const discoverVolumes = typeof config?.discoverVolumes === "boolean" ? config.discoverVolumes : base.discoverVolumes;
+  const mediaCacheSeconds = resolveMediaCacheSeconds(
+    config?.mediaCacheDays,
+    base.mediaCacheSeconds
+  );
   return {
     host: "127.0.0.1",
     port: 0,
@@ -26337,7 +26420,8 @@ function resolveConfig(config) {
     discoverVolumes,
     extraMounts,
     // DSH's client bundle renders the UI; never serve mplayer's static build.
-    staticDir: ""
+    staticDir: "",
+    mediaCacheSeconds
   };
 }
 function sendJsonError(response, status, message) {

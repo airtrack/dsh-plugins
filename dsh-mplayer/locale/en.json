@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "mplayer",
-    "description": "Browse local folders and mounted drives from the DSH sidebar and play videos with native HTTP Range streaming, HEVC hev1/hvc1 correction and same-folder subtitles. Open mplayer in the left panel. The mplayer API runs inside the DSH Host process under /plugin-mplayer, so the panel only works while DSH is running; file listings, theme preferences and the autoplay setting stay on your machine and never enter the model context."
+    "description": "Browse local folders and mounted drives from the DSH sidebar and play videos with native HTTP Range streaming, HEVC hev1/hvc1 correction, same-folder subtitles and single-file / A-B loop playback. Open mplayer in the left panel. The mplayer API runs inside the DSH Host process under /plugin-mplayer, so the panel only works while DSH is running; file listings, theme preferences and the autoplay setting stay on your machine and never enter the model context."
   }
 }

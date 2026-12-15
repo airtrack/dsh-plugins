@@ -1192,7 +1192,8 @@ button {
   justify-content: space-between;
   pointer-events: none;
   transition: opacity 0.22s ease;
-  z-index: 10;
+  /* Keep menus above the center play button and OSD feedback inside the stage. */
+  z-index: 13;
 }
 
 .video-stage.hud-visible .player-hud {
@@ -1289,6 +1290,22 @@ button {
   background: #5686fe;
 }
 
+.scrub-ab-range {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  border-radius: 3px;
+  background: rgba(245, 183, 79, 0.62);
+  box-shadow: 0 0 0 1px rgba(245, 183, 79, 0.4);
+  pointer-events: none;
+  transition: background 0.15s, box-shadow 0.15s;
+}
+
+.scrub-ab-range.selected {
+  background: #f5b74f;
+  box-shadow: 0 0 8px rgba(245, 183, 79, 0.8);
+}
+
 .scrub-thumb {
   position: absolute;
   top: 50%;
@@ -1299,6 +1316,7 @@ button {
   box-shadow: 0 0 8px rgba(0, 0, 0, 0.6);
   transform: translate(-50%, -50%) scale(0.85);
   transition: transform 0.12s;
+  z-index: 2;
 }
 
 .scrub-track:hover .scrub-thumb,
@@ -1399,6 +1417,39 @@ button {
   max-width: 260px;
 }
 
+.hud-popover.drop-down {
+  bottom: auto;
+  top: calc(100% + 10px);
+}
+
+.hud-popover.loop-popover {
+  max-height: min(320px, 70vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.popover-heading {
+  padding: 5px 10px 3px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: rgba(249, 250, 251, 0.52);
+}
+
+.popover-heading:not(:first-child) {
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(249, 250, 251, 0.09);
+}
+
+.popover-hint {
+  padding: 6px 10px 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #a1a6b2;
+  overflow-wrap: anywhere;
+}
+
 .popover-item {
   width: 100%;
   display: flex;
@@ -1489,6 +1540,12 @@ button {
   color: var(--blue-info);
   border-color: var(--blue-border);
   background: var(--blue-soft);
+}
+
+.meta-pill.loop-active {
+  color: var(--warn);
+  border-color: var(--warn-border, rgba(245, 183, 79, 0.38));
+  background: var(--warn-soft);
 }
 
 .audio-warning {
@@ -1986,6 +2043,19 @@ button {
     -webkit-overflow-scrolling: touch;
   }
 
+  .hud-popover.loop-popover .popover-item {
+    padding: 6px 9px;
+    font-size: 12.5px;
+  }
+
+  .hud-popover.loop-popover .popover-heading {
+    display: none;
+  }
+
+  .hud-popover.loop-popover .popover-hint {
+    padding: 5px 9px 7px;
+  }
+
   .video-element {
     max-height: 44dvh;
   }
@@ -2040,6 +2110,13 @@ button {
     -webkit-overflow-scrolling: touch;
     overscroll-behavior: contain;
     padding: 8px 10px calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* Portrait phones: keep the loop menu inside the 16:9 stage on narrow screens */
+@media (max-width: 900px) and (orientation: portrait) {
+  .hud-popover.wide.loop-popover {
+    max-height: clamp(96px, calc(56.25vw - 62px), 144px);
   }
 }
 

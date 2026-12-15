@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { parseAbLoopJson, type AbLoopData } from '../media/abloop.js';
 import { classifyFile } from './mediaTypes.js';
 import { PathAccessError, type RootRegistry, type RootKind } from './roots.js';
 
@@ -41,7 +42,10 @@ export interface SiblingMediaInfo {
     autoMatch: boolean;
     label: string;
   }>;
+  abLoop: AbLoopData | null;
 }
+
+const MAX_AB_LOOP_FILE_BYTES = 1024 * 1024;
 
 const naturalCollator = new Intl.Collator(undefined, {
   numeric: true,
@@ -210,5 +214,24 @@ export async function findSiblingMedia(
       return naturalCollator.compare(a.name, b.name);
     });
 
-  return { siblings, subtitles };
+  // Sibling A-B loop ranges live next to the video as `<video stem>.abloop.json`.
+  const abLoopName = `${videoName.slice(0, videoName.length - videoExt.length)}.abloop.json`;
+  const abLoopEntry =
+    listing.entries.find((entry) => entry.name === abLoopName) ??
+    listing.entries.find((entry) => entry.name.toLowerCase() === abLoopName.toLowerCase());
+  let abLoop: AbLoopData | null = null;
+  if (abLoopEntry) {
+    try {
+      const resolved = await registry.resolveSafePath(rootId, abLoopEntry.path);
+      if (resolved.stat.isFile() && resolved.stat.size <= MAX_AB_LOOP_FILE_BYTES) {
+        const text = await fs.readFile(resolved.realPath, 'utf8');
+        abLoop = parseAbLoopJson(text);
+      }
+    } catch {
+      // Missing/unreadable/unsafe sibling loop file: treat as "no A-B data".
+      abLoop = null;
+    }
+  }
+
+  return { siblings, subtitles, abLoop };
 }

@@ -13,6 +13,18 @@ export interface ServerConfig {
   discoverVolumes: boolean;
   extraMounts: CustomMountConfig[];
   staticDir: string;
+  /** Browser cache lifetime (seconds) advertised for streamed media. */
+  mediaCacheSeconds: number;
+}
+
+const DEFAULT_MEDIA_CACHE_DAYS = 7;
+const MAX_MEDIA_CACHE_DAYS = 3650;
+
+function parseMediaCacheDays(raw: string | undefined, fallbackDays: number): number {
+  if (raw === undefined || raw.trim() === '') return fallbackDays;
+  const days = Number(raw);
+  if (!Number.isFinite(days) || days < 0) return fallbackDays;
+  return Math.min(days, MAX_MEDIA_CACHE_DAYS);
 }
 
 function parseMountSpec(spec: string): CustomMountConfig | null {
@@ -41,6 +53,7 @@ export function parseConfig(
   let rootDir = path.resolve(env.MPLAYER_ROOT || os.homedir());
   let discoverVolumes = env.MPLAYER_NO_VOLUMES !== '1' && env.MPLAYER_NO_VOLUMES !== 'true';
   const extraMounts: CustomMountConfig[] = [];
+  let mediaCacheDays = parseMediaCacheDays(env.MPLAYER_MEDIA_CACHE_DAYS, DEFAULT_MEDIA_CACHE_DAYS);
 
   if (env.MPLAYER_MOUNTS) {
     const sep = process.platform === 'win32' ? ';' : ':';
@@ -64,6 +77,8 @@ export function parseConfig(
     } else if ((arg === '--mount' || arg === '-m') && argv[i + 1]) {
       const parsed = parseMountSpec(argv[++i]!);
       if (parsed) extraMounts.push(parsed);
+    } else if (arg === '--media-cache-days' && argv[i + 1]) {
+      mediaCacheDays = parseMediaCacheDays(argv[++i]!, DEFAULT_MEDIA_CACHE_DAYS);
     } else if (arg === '--no-volumes') {
       discoverVolumes = false;
     } else if (arg === '--help' || arg === '-h') {
@@ -81,6 +96,7 @@ export function parseConfig(
     discoverVolumes,
     extraMounts,
     staticDir,
+    mediaCacheSeconds: Math.round(mediaCacheDays * 86400),
   };
 }
 
@@ -95,6 +111,8 @@ Options:
       --host <host>       Bind address (default: 0.0.0.0, env: MPLAYER_HOST)
   -r, --root <dir>        Primary root directory (default: $HOME, env: MPLAYER_ROOT)
   -m, --mount <spec>      Add extra mount shortcut: /path or Name=/path (repeatable, env: MPLAYER_MOUNTS)
+      --media-cache-days <days>
+                         Browser cache lifetime for streamed media (default: 7, env: MPLAYER_MEDIA_CACHE_DAYS)
       --no-volumes        Disable automatic mounted drive discovery (env: MPLAYER_NO_VOLUMES=1)
   -h, --help              Show this help
 `);

@@ -80,6 +80,16 @@ export interface SubtitleCandidate {
   label: string;
 }
 
+export interface AbLoopSegment {
+  start: number;
+  end: number;
+}
+
+export interface AbLoopData {
+  version: number;
+  loops: AbLoopSegment[];
+}
+
 export interface ProbeResponse {
   file: {
     rootId: string;
@@ -108,6 +118,7 @@ export interface ProbeResponse {
   };
   siblings: DirectoryEntry[];
   subtitles: SubtitleCandidate[];
+  abLoop: AbLoopData | null;
 }
 
 export interface ServerCapabilities {

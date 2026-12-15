@@ -10,8 +10,9 @@ filesystem runs inside the DSH Host process instead of a separate server or port
 1. Open **mplayer 媒体库** in the left panel.
 2. Browse `$HOME`, discovered volumes, or configured mounts, then pick a video.
 3. Use the panel's own controls: playback list, subtitles, playback speed,
-   fullscreen, picture-in-picture, and mplayer's keyboard shortcuts. The route
-   (folder / playing file) lives in component state, so DSH's URL and
+   single-file / A-B range loop (reads sibling `<video stem>.abloop.json`
+   files), fullscreen, picture-in-picture, and mplayer's keyboard shortcuts. The
+   route (folder / playing file) lives in component state, so DSH's URL and
    Back/Forward history are left alone.
 
 The panel keeps mplayer's Chinese interface copy and its own dark/light theme
@@ -32,6 +33,7 @@ The bundle row accepts optional keys in `cordis.patch.yml`:
           - name: NAS
             path: /Volumes/NAS/movies
         discoverVolumes: true
+        mediaCacheDays: 7
 ```
 
 | Key | Env fallback | Default |
@@ -39,6 +41,7 @@ The bundle row accepts optional keys in `cordis.patch.yml`:
 | `root` | `MPLAYER_ROOT` | `$HOME` |
 | `mounts` (paths or `{name, path}`) | `MPLAYER_MOUNTS` (`:`-separated) | none |
 | `discoverVolumes` | `MPLAYER_NO_VOLUMES=1` disables | `true` |
+| `mediaCacheDays` | `MPLAYER_MEDIA_CACHE_DAYS` | `7` (`0` disables) |
 
 `MPLAYER_PORT` / `MPLAYER_HOST` do not apply: the API shares DSH's web server.
 

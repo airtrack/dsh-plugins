@@ -128,9 +128,9 @@ diff -ruN a/src/api/client.ts b/src/api/client.ts
      headers: { Accept: 'application/json' },
      signal,
    });
-@@ -86,12 +97,12 @@
-   if (compat === 'hvc1') {
-     qs.set('compat', 'hvc1');
+@@ -92,12 +103,12 @@
+   if (cacheVersion) {
+     qs.set('v', cacheVersion);
    }
 -  return `api/stream?${qs.toString()}`;
 +  return apiUrl(`api/stream?${qs.toString()}`);
