@@ -2472,15 +2472,28 @@ window.__ModuleLoader__.load({
           },
           h('div', { className: 'gg_detail_meta_pane', style: { width: `${splitRatio}%` } },
             detailMode === 'commit' && !commitDetails
-              ? h('div', { className: 'gg_meta_card gg_muted' }, t('common.loading'))
+              ? h('div', { className: 'gg_meta_card gg_meta_loading_row' },
+                h('span', { className: 'gg_muted' }, t('common.loading')),
+                h('button', {
+                  type: 'button',
+                  className: 'gg_iconbtn gg_close_mobile',
+                  title: t('common.close'),
+                  onClick: onClose,
+                }, h(Icon, { name: 'close', size: 13 })))
               : null,
             detailMode === 'commit' && commitDetails
               ? h('div', { className: 'gg_meta_card' },
-                h('div', { className: 'gg_meta_row' },
+                h('div', { className: 'gg_meta_row gg_meta_row_head' },
                   h('span', { className: 'gg_meta_k' }, t('details.commit')),
-                  h('code', { className: 'gg_meta_v gg_mono' }, commitDetails.hash),
+                  h('code', { className: 'gg_meta_v gg_mono gg_meta_sha', title: commitDetails.hash }, commitDetails.hash),
                   h('button', { type: 'button', className: 'gg_fbtn', onClick: () => onCopy(commitDetails.hash), title: t('common.copy') },
-                    h(Icon, { name: 'copy', size: 11 }))),
+                    h(Icon, { name: 'copy', size: 11 })),
+                  h('button', {
+                    type: 'button',
+                    className: 'gg_iconbtn gg_close_mobile',
+                    title: t('common.close'),
+                    onClick: onClose,
+                  }, h(Icon, { name: 'close', size: 13 }))),
                 commitDetails.parents.length > 0
                   ? h('div', { className: 'gg_meta_row' },
                     h('span', { className: 'gg_meta_k' }, t('details.parents')),
@@ -2494,11 +2507,17 @@ window.__ModuleLoader__.load({
                   : null,
                 h('div', { className: 'gg_meta_row' },
                   h('span', { className: 'gg_meta_k' }, t('details.author')),
-                  h('span', { className: 'gg_meta_v' }, `${commitDetails.author} <${commitDetails.authorEmail}> · ${formatFullDate(commitDetails.authorDate)}`)),
+                  h('span', { className: 'gg_meta_v' },
+                    commitDetails.author,
+                    commitDetails.authorEmail ? h('span', { className: 'gg_meta_email' }, ` <${commitDetails.authorEmail}>`) : null,
+                    ` · ${formatFullDate(commitDetails.authorDate)}`)),
                 commitDetails.committer && (commitDetails.committer !== commitDetails.author || commitDetails.date !== commitDetails.authorDate)
                   ? h('div', { className: 'gg_meta_row' },
                     h('span', { className: 'gg_meta_k' }, t('details.committer')),
-                    h('span', { className: 'gg_meta_v' }, `${commitDetails.committer} <${commitDetails.committerEmail}> · ${formatFullDate(commitDetails.date)}`))
+                    h('span', { className: 'gg_meta_v' },
+                      commitDetails.committer,
+                      commitDetails.committerEmail ? h('span', { className: 'gg_meta_email' }, ` <${commitDetails.committerEmail}>`) : null,
+                      ` · ${formatFullDate(commitDetails.date)}`))
                   : null,
                 h('pre', { className: 'gg_commit_body' },
                   commitDetails.body ? `${commitDetails.subject}\n\n${commitDetails.body}` : commitDetails.subject))
@@ -2546,7 +2565,7 @@ window.__ModuleLoader__.load({
                 detailMode === 'commit'
                   ? h('button', {
                     type: 'button',
-                    className: 'gg_iconbtn',
+                    className: 'gg_iconbtn gg_close_desktop',
                     title: t('common.close'),
                     onClick: onClose,
                   }, h(Icon, { name: 'close', size: 13 }))
@@ -4103,6 +4122,7 @@ window.__ModuleLoader__.load({
                           h('div', {
                             className: 'gg_inline_row',
                             'data-expanded-hash': commit.hash,
+                            style: { '--gg-inline-accent': laneColor(row.colorIndex) },
                           },
                           h('div', { className: 'gg_inline_gutter' },
                             h(GraphContinuationCell, { rails: row.outgoingRails, graphWidth })),
@@ -5023,21 +5043,69 @@ window.__ModuleLoader__.load({
   min-width: 0;
   overflow: hidden;
 }
+.gg_close_mobile { display: none; }
+.gg_meta_loading_row { flex-direction: row; align-items: center; justify-content: space-between; }
+.gg_meta_row_head { align-items: center; }
+
 @container gg (max-width: 600px) {
+  .gg_inline_card {
+    height: auto !important;
+    max-height: 68vh;
+  }
+  .gg_inline_resizer_b { display: none; }
+  .gg_detail {
+    height: auto;
+    max-height: 68vh;
+  }
+  .gg_detail_body {
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .gg_detail_col {
+    flex: none;
+    overflow: visible;
+  }
   .gg_detail_info_files {
     flex-direction: column;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
   }
   .gg_detail_meta_pane {
     width: 100% !important;
     min-width: 0;
-    max-height: 44%;
-    border-bottom: 1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1));
+    max-height: none;
+    overflow: visible;
+    border-bottom: 1px solid var(--dsw-alias-border-l1);
   }
   .gg_detail_resizer { display: none; }
   .gg_detail_files_pane {
-    flex: 1 1 auto;
+    flex: none;
+    overflow: visible;
   }
+  .gg_files_scroll {
+    flex: none;
+    overflow: visible;
+    padding-bottom: 6px;
+  }
+  .gg_close_desktop { display: none; }
+  .gg_close_mobile { display: inline-flex; width: 22px; height: 22px; }
   .gg_diff_hint { display: none; }
+  .gg_meta_card { padding: 10px 10px 10px 8px; gap: 5px; }
+  .gg_meta_k { width: 50px; }
+  .gg_meta_sha { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .gg_meta_email { display: none; }
+  .gg_commit_body { font-size: 13px; line-height: 1.55; margin-top: 8px; padding-top: 8px; }
+  .gg_files_bar { padding: 7px 10px; }
+  .gg_frow { min-height: 32px; height: auto; padding-top: 4px; padding-bottom: 4px; font-size: 12.5px; }
+}
+@container gg (max-width: 480px) {
+  .gg_inline_row {
+    grid-template-columns: minmax(0, 1fr);
+    border-left: 3px solid var(--gg-inline-accent, var(--dsw-alias-state-business-primary, #3b82f6));
+  }
+  .gg_inline_gutter { display: none; }
+  .gg_meta_card { padding: 10px 12px; }
+  .gg_files_bar { padding: 7px 12px; }
 }
 
 .gg_meta_card {

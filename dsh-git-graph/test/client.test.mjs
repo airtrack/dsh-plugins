@@ -583,6 +583,8 @@ describe('Client Git Graph plugin', () => {
       assert.equal(byClass(withDetails, 'gg_detail_head').length, 0, 'no redundant top commit-message header in commit details')
       assert.equal(byClass(withDetails, 'gg_detail_resizer').length, 1, 'draggable vertical divider rendered between commit message and file list')
       assert.equal(byClass(withDetails, 'gg_inline_resizer_b').length, 1, 'draggable bottom edge resizer rendered on inline details')
+      assert.equal(byClass(withDetails, 'gg_close_desktop').length, 1, 'desktop close button in top-right of files bar')
+      assert.equal(byClass(withDetails, 'gg_close_mobile').length, 1, 'mobile close button in top-right of commit header row')
       assert.equal(byClass(withDetails, 'gg_commit_body')[0].props.children, 'Merge feat into main\n\nDetailed body for aaaa111')
 
       // Drag bottom edge resizer and verify strict clamping between 1/5 (20%) and 2/3 (66.67%) of page height
