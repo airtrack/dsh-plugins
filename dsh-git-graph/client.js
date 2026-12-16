@@ -539,10 +539,20 @@ window.__ModuleLoader__.load({
     // Preferences persisted in localStorage & shared across Graph + Diff tabs
     // -----------------------------------------------------------------------
 
+    const DETAIL_HEIGHT_MIN_RATIO = 1 / 5
+    const DETAIL_HEIGHT_MAX_RATIO = 2 / 3
+    const DETAIL_HEIGHT_DEFAULT_RATIO = 0.36
+
+    function clampDetailHeightRatio(v) {
+      if (!Number.isFinite(v)) return DETAIL_HEIGHT_DEFAULT_RATIO
+      return Math.min(DETAIL_HEIGHT_MAX_RATIO, Math.max(DETAIL_HEIGHT_MIN_RATIO, v))
+    }
+
     const DEFAULT_PREFS = {
       graphStyle: 'rounded', // 'rounded' | 'angular'
       dateFormat: 'relative', // 'relative' | 'datetime'
-      detailLayout: 'bottom', // 'bottom' | 'right'
+      detailSplitRatio: 45, // percentage width of left commit-message pane in inline details
+      detailHeightRatio: DETAIL_HEIGHT_DEFAULT_RATIO, // fraction of page height (1/5 .. 2/3)
       diffMode: 'split', // 'split' (default side-by-side) | 'unified'
       fileView: 'tree', // 'tree' | 'list'
       showRemoteBranches: true,
@@ -2201,6 +2211,60 @@ window.__ModuleLoader__.load({
       const [collapsedDirs, setCollapsedDirs] = useState(() => new Set())
       const [commitMsg, setCommitMsg] = useState('')
       const [amend, setAmend] = useState(false)
+      const savedRatio = Number.isFinite(prefs?.detailSplitRatio)
+        ? Math.min(78, Math.max(20, prefs.detailSplitRatio))
+        : 45
+      const [splitRatio, setSplitRatio] = useState(savedRatio)
+      const [resizingSplit, setResizingSplit] = useState(false)
+      const splitContainerRef = useRef(null)
+      const splitRatioRef = useRef(savedRatio)
+
+      useEffect(() => {
+        if (!resizingSplit) {
+          splitRatioRef.current = savedRatio
+          setSplitRatio(savedRatio)
+        }
+      }, [savedRatio, resizingSplit])
+
+      const startSplitResize = useCallback((e) => {
+        if (typeof window === 'undefined') return
+        e.preventDefault()
+        e.stopPropagation()
+        const box = splitContainerRef.current?.getBoundingClientRect()
+        if (!box || box.width <= 0) return
+        setResizingSplit(true)
+        const docBody = splitContainerRef.current?.ownerDocument?.body
+        const prevSelect = docBody ? docBody.style.userSelect : ''
+        const prevCursor = docBody ? docBody.style.cursor : ''
+        if (docBody) {
+          docBody.style.userSelect = 'none'
+          docBody.style.cursor = 'col-resize'
+        }
+        const onMove = (ev) => {
+          const pct = ((ev.clientX - box.left) / box.width) * 100
+          const clamped = Math.round(Math.min(78, Math.max(20, pct)) * 10) / 10
+          splitRatioRef.current = clamped
+          setSplitRatio(clamped)
+        }
+        const onUp = () => {
+          setResizingSplit(false)
+          if (docBody) {
+            docBody.style.userSelect = prevSelect
+            docBody.style.cursor = prevCursor
+          }
+          window.removeEventListener('mousemove', onMove)
+          window.removeEventListener('mouseup', onUp)
+          updateSharedPrefs({ detailSplitRatio: splitRatioRef.current })
+        }
+        window.addEventListener('mousemove', onMove)
+        window.addEventListener('mouseup', onUp)
+      }, [])
+
+      const resetSplitRatio = useCallback(() => {
+        splitRatioRef.current = 45
+        setSplitRatio(45)
+        updateSharedPrefs({ detailSplitRatio: 45 })
+      }, [])
 
       const activeDetailKey = detailMode === 'compare'
         ? `${compareData?.from?.hash ?? ''}:${compareData?.to?.hash ?? ''}`
@@ -2362,6 +2426,7 @@ window.__ModuleLoader__.load({
       }
 
       const renderHeader = () => {
+        if (detailMode === 'commit') return null
         if (detailMode === 'uncommitted') {
           return h('div', { className: 'gg_detail_head' },
             h('div', { className: 'gg_detail_title' },
@@ -2389,25 +2454,6 @@ window.__ModuleLoader__.load({
               h('button', { type: 'button', className: 'gg_iconbtn', onClick: onClose, title: t('details.exitCompare') },
                 h(Icon, { name: 'close', size: 14 }))))
         }
-        if (commitDetails) {
-          return h('div', { className: 'gg_detail_head' },
-            h('div', { className: 'gg_detail_title' },
-              h('code', {
-                className: 'gg_sha_pill gg_clickable',
-                title: commitDetails.hash,
-                onClick: () => onCopy(commitDetails.hash),
-              }, commitDetails.shortHash),
-              h('strong', { className: 'gg_detail_subj', title: commitDetails.subject }, commitDetails.subject)),
-            h('div', { className: 'gg_detail_actions' },
-              !commitDetails.isStash
-                ? h(Fragment, null,
-                  h('button', { type: 'button', className: 'gg_btn gg_btn_xs', onClick: () => onQuickAction('createBranch', commitDetails) }, t('menu.createBranch').replace(/…$/, '')),
-                  h('button', { type: 'button', className: 'gg_btn gg_btn_xs', onClick: () => onQuickAction('addTag', commitDetails) }, t('menu.addTag').replace(/…$/, '')),
-                  h('button', { type: 'button', className: 'gg_btn gg_btn_xs', onClick: () => onQuickAction('cherryPick', commitDetails) }, 'Cherry Pick'))
-                : null,
-              h('button', { type: 'button', className: 'gg_iconbtn', onClick: onClose, title: t('common.close') },
-                h(Icon, { name: 'close', size: 14 }))))
-        }
         return h('div', { className: 'gg_detail_head' },
           h('span', { className: 'gg_muted' }, t('common.loading')),
           h('button', { type: 'button', className: 'gg_iconbtn', onClick: onClose, title: t('common.close') },
@@ -2420,69 +2466,91 @@ window.__ModuleLoader__.load({
         renderHeader(),
         detailMode === 'uncommitted'
           ? renderWorkingTree()
-          : h('div', { className: 'gg_detail_body gg_detail_info_files' },
-            h('div', { className: 'gg_detail_meta_pane' },
-              detailMode === 'commit' && commitDetails
-                ? h('div', { className: 'gg_meta_card' },
-                  h('div', { className: 'gg_meta_row' },
-                    h('span', { className: 'gg_meta_k' }, t('details.commit')),
-                    h('code', { className: 'gg_meta_v gg_mono' }, commitDetails.hash),
-                    h('button', { type: 'button', className: 'gg_fbtn', onClick: () => onCopy(commitDetails.hash), title: t('common.copy') },
-                      h(Icon, { name: 'copy', size: 11 }))),
-                  commitDetails.parents.length > 0
-                    ? h('div', { className: 'gg_meta_row' },
-                      h('span', { className: 'gg_meta_k' }, t('details.parents')),
-                      h('span', { className: 'gg_meta_v gg_parents' },
-                        commitDetails.parents.map(p => h('button', {
-                          key: p,
-                          type: 'button',
-                          className: 'gg_parent_link',
-                          onClick: () => onJumpToCommit(p),
-                        }, p.slice(0, 7)))))
-                    : null,
-                  h('div', { className: 'gg_meta_row' },
-                    h('span', { className: 'gg_meta_k' }, t('details.author')),
-                    h('span', { className: 'gg_meta_v' }, `${commitDetails.author} <${commitDetails.authorEmail}> · ${formatFullDate(commitDetails.authorDate)}`)),
-                  commitDetails.committer && (commitDetails.committer !== commitDetails.author || commitDetails.date !== commitDetails.authorDate)
-                    ? h('div', { className: 'gg_meta_row' },
-                      h('span', { className: 'gg_meta_k' }, t('details.committer')),
-                      h('span', { className: 'gg_meta_v' }, `${commitDetails.committer} <${commitDetails.committerEmail}> · ${formatFullDate(commitDetails.date)}`))
-                    : null,
-                  h('pre', { className: 'gg_commit_body' },
-                    commitDetails.body ? `${commitDetails.subject}\n\n${commitDetails.body}` : commitDetails.subject))
-                : null,
+          : h('div', {
+            ref: splitContainerRef,
+            className: resizingSplit ? 'gg_detail_body gg_detail_info_files is-resizing' : 'gg_detail_body gg_detail_info_files',
+          },
+          h('div', { className: 'gg_detail_meta_pane', style: { width: `${splitRatio}%` } },
+            detailMode === 'commit' && !commitDetails
+              ? h('div', { className: 'gg_meta_card gg_muted' }, t('common.loading'))
+              : null,
+            detailMode === 'commit' && commitDetails
+              ? h('div', { className: 'gg_meta_card' },
+                h('div', { className: 'gg_meta_row' },
+                  h('span', { className: 'gg_meta_k' }, t('details.commit')),
+                  h('code', { className: 'gg_meta_v gg_mono' }, commitDetails.hash),
+                  h('button', { type: 'button', className: 'gg_fbtn', onClick: () => onCopy(commitDetails.hash), title: t('common.copy') },
+                    h(Icon, { name: 'copy', size: 11 }))),
+                commitDetails.parents.length > 0
+                  ? h('div', { className: 'gg_meta_row' },
+                    h('span', { className: 'gg_meta_k' }, t('details.parents')),
+                    h('span', { className: 'gg_meta_v gg_parents' },
+                      commitDetails.parents.map(p => h('button', {
+                        key: p,
+                        type: 'button',
+                        className: 'gg_parent_link',
+                        onClick: () => onJumpToCommit(p),
+                      }, p.slice(0, 7)))))
+                  : null,
+                h('div', { className: 'gg_meta_row' },
+                  h('span', { className: 'gg_meta_k' }, t('details.author')),
+                  h('span', { className: 'gg_meta_v' }, `${commitDetails.author} <${commitDetails.authorEmail}> · ${formatFullDate(commitDetails.authorDate)}`)),
+                commitDetails.committer && (commitDetails.committer !== commitDetails.author || commitDetails.date !== commitDetails.authorDate)
+                  ? h('div', { className: 'gg_meta_row' },
+                    h('span', { className: 'gg_meta_k' }, t('details.committer')),
+                    h('span', { className: 'gg_meta_v' }, `${commitDetails.committer} <${commitDetails.committerEmail}> · ${formatFullDate(commitDetails.date)}`))
+                  : null,
+                h('pre', { className: 'gg_commit_body' },
+                  commitDetails.body ? `${commitDetails.subject}\n\n${commitDetails.body}` : commitDetails.subject))
+              : null,
 
-              detailMode === 'compare' && compareData
-                ? h('div', { className: 'gg_meta_card' },
-                  h('div', { className: 'gg_meta_row' },
-                    h('span', { className: 'gg_meta_k' }, 'From'),
-                    h('button', { type: 'button', className: 'gg_parent_link', onClick: () => onJumpToCommit(compareData.from.hash) }, compareData.from.shortHash),
-                    h('span', { className: 'gg_meta_v gg_ellipsis' }, compareData.from.subject)),
-                  h('div', { className: 'gg_meta_row' },
-                    h('span', { className: 'gg_meta_k' }, 'To'),
-                    h('button', { type: 'button', className: 'gg_parent_link', onClick: () => onJumpToCommit(compareData.to.hash) }, compareData.to.shortHash),
-                    h('span', { className: 'gg_meta_v gg_ellipsis' }, compareData.to.subject)))
-                : null),
+            detailMode === 'compare' && compareData
+              ? h('div', { className: 'gg_meta_card' },
+                h('div', { className: 'gg_meta_row' },
+                  h('span', { className: 'gg_meta_k' }, 'From'),
+                  h('button', { type: 'button', className: 'gg_parent_link', onClick: () => onJumpToCommit(compareData.from.hash) }, compareData.from.shortHash),
+                  h('span', { className: 'gg_meta_v gg_ellipsis' }, compareData.from.subject)),
+                h('div', { className: 'gg_meta_row' },
+                  h('span', { className: 'gg_meta_k' }, 'To'),
+                  h('button', { type: 'button', className: 'gg_parent_link', onClick: () => onJumpToCommit(compareData.to.hash) }, compareData.to.shortHash),
+                  h('span', { className: 'gg_meta_v gg_ellipsis' }, compareData.to.subject)))
+              : null),
 
-            h('div', { className: 'gg_detail_files_pane' },
-              h('div', { className: 'gg_files_bar' },
-                h('span', { className: 'gg_files_summary' },
-                  stats
-                    ? h(Fragment, null,
-                      t('details.files', { count: stats.filesChanged }),
-                      ' ',
-                      h('span', { className: 'gg_num_add' }, `+${stats.insertions}`),
-                      ' ',
-                      h('span', { className: 'gg_num_del' }, `-${stats.deletions}`))
-                    : t('common.loading')),
-                h('div', { className: 'gg_files_tools' },
-                  h('span', { className: 'gg_diff_hint' }, t('details.openDiffHint')),
-                  h('button', {
+          h('div', {
+            className: resizingSplit ? 'gg_detail_resizer is-active' : 'gg_detail_resizer',
+            role: 'separator',
+            'aria-orientation': 'vertical',
+            onMouseDown: startSplitResize,
+            onDoubleClick: resetSplitRatio,
+          }),
+
+          h('div', { className: 'gg_detail_files_pane' },
+            h('div', { className: 'gg_files_bar' },
+              h('span', { className: 'gg_files_summary' },
+                stats
+                  ? h(Fragment, null,
+                    t('details.files', { count: stats.filesChanged }),
+                    ' ',
+                    h('span', { className: 'gg_num_add' }, `+${stats.insertions}`),
+                    ' ',
+                    h('span', { className: 'gg_num_del' }, `-${stats.deletions}`))
+                  : t('common.loading')),
+              h('div', { className: 'gg_files_tools' },
+                h('span', { className: 'gg_diff_hint' }, t('details.openDiffHint')),
+                h('button', {
+                  type: 'button',
+                  className: 'gg_iconbtn',
+                  title: prefs.fileView === 'tree' ? t('details.listView') : t('details.treeView'),
+                  onClick: onToggleFileView,
+                }, h(Icon, { name: prefs.fileView === 'tree' ? 'list' : 'tree', size: 13 })),
+                detailMode === 'commit'
+                  ? h('button', {
                     type: 'button',
                     className: 'gg_iconbtn',
-                    title: prefs.fileView === 'tree' ? t('details.listView') : t('details.treeView'),
-                    onClick: onToggleFileView,
-                  }, h(Icon, { name: prefs.fileView === 'tree' ? 'list' : 'tree', size: 13 })))),
+                    title: t('common.close'),
+                    onClick: onClose,
+                  }, h(Icon, { name: 'close', size: 13 }))
+                  : null)),
 
               files.length > 6
                 ? h('div', { className: 'gg_files_filter' },
@@ -2783,11 +2851,88 @@ window.__ModuleLoader__.load({
       const [commitDetails, setCommitDetails] = useState(() => initialCache?.commitDetails ?? null)
       const [compareData, setCompareData] = useState(() => initialCache?.compareData ?? null)
 
+      const savedHeightRatio = clampDetailHeightRatio(prefs.detailHeightRatio)
+      const [detailHeightRatio, setDetailHeightRatio] = useState(savedHeightRatio)
+      const [resizingDetailHeight, setResizingDetailHeight] = useState(false)
+      const [paneHeight, setPaneHeight] = useState(0)
+
       const rootRef = useRef(null)
+      const inlineCardRef = useRef(null)
+      const detailHeightRatioRef = useRef(savedHeightRatio)
       const searchInputRef = useRef(null)
       const rowRefs = useRef(new Map())
       const hydratedCacheKeyRef = useRef(initialCache ? cacheKey : null)
       const loadedQueryKeyRef = useRef(initialCache?.queryKey ?? null)
+
+      useEffect(() => {
+        if (!resizingDetailHeight) {
+          detailHeightRatioRef.current = savedHeightRatio
+          setDetailHeightRatio(savedHeightRatio)
+        }
+      }, [savedHeightRatio, resizingDetailHeight])
+
+      useEffect(() => {
+        const el = rootRef.current
+        const measure = () => {
+          const hPx = el?.getBoundingClientRect?.().height || (typeof window !== 'undefined' ? window.innerHeight : 0) || 0
+          if (hPx > 0) setPaneHeight(prev => (Math.abs(prev - hPx) > 1 ? hPx : prev))
+        }
+        measure()
+        if (typeof ResizeObserver === 'function' && el) {
+          const ro = new ResizeObserver(measure)
+          ro.observe(el)
+          return () => ro.disconnect()
+        }
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          window.addEventListener('resize', measure)
+          return () => window.removeEventListener('resize', measure)
+        }
+        return undefined
+      }, [cwd, notRepo])
+
+      const startDetailHeightResize = useCallback((e) => {
+        if (typeof window === 'undefined') return
+        e.preventDefault()
+        e.stopPropagation()
+        const pageH = rootRef.current?.getBoundingClientRect?.().height || window.innerHeight || 0
+        if (pageH <= 0) return
+        const startH = inlineCardRef.current?.getBoundingClientRect?.().height || (pageH * detailHeightRatioRef.current)
+        const startY = e.clientY
+        const minH = pageH * DETAIL_HEIGHT_MIN_RATIO
+        const maxH = pageH * DETAIL_HEIGHT_MAX_RATIO
+        setResizingDetailHeight(true)
+        const docBody = rootRef.current?.ownerDocument?.body
+        const prevSelect = docBody ? docBody.style.userSelect : ''
+        const prevCursor = docBody ? docBody.style.cursor : ''
+        if (docBody) {
+          docBody.style.userSelect = 'none'
+          docBody.style.cursor = 'row-resize'
+        }
+        const onMove = (ev) => {
+          const nextH = Math.min(maxH, Math.max(minH, startH + (ev.clientY - startY)))
+          const nextRatio = clampDetailHeightRatio(nextH / pageH)
+          detailHeightRatioRef.current = nextRatio
+          setDetailHeightRatio(nextRatio)
+        }
+        const onUp = () => {
+          setResizingDetailHeight(false)
+          if (docBody) {
+            docBody.style.userSelect = prevSelect
+            docBody.style.cursor = prevCursor
+          }
+          window.removeEventListener('mousemove', onMove)
+          window.removeEventListener('mouseup', onUp)
+          updateSharedPrefs({ detailHeightRatio: Math.round(detailHeightRatioRef.current * 1000) / 1000 })
+        }
+        window.addEventListener('mousemove', onMove)
+        window.addEventListener('mouseup', onUp)
+      }, [])
+
+      const resetDetailHeight = useCallback(() => {
+        detailHeightRatioRef.current = DETAIL_HEIGHT_DEFAULT_RATIO
+        setDetailHeightRatio(DETAIL_HEIGHT_DEFAULT_RATIO)
+        updateSharedPrefs({ detailHeightRatio: DETAIL_HEIGHT_DEFAULT_RATIO })
+      }, [])
 
       // Menus, dialogs, toasts
       const [contextMenu, setContextMenu] = useState(null)
@@ -3948,6 +4093,11 @@ window.__ModuleLoader__.load({
 
                         if (!isExpanded) return rowEl
 
+                        const clampedHeightRatio = clampDetailHeightRatio(detailHeightRatio)
+                        const inlineCardStyle = paneHeight > 0
+                          ? { height: `${Math.round(paneHeight * clampedHeightRatio)}px` }
+                          : { height: `clamp(20vh, ${(clampedHeightRatio * 100).toFixed(2)}vh, 66.67vh)` }
+
                         return h(Fragment, { key: commit.hash },
                           rowEl,
                           h('div', {
@@ -3957,7 +4107,9 @@ window.__ModuleLoader__.load({
                           h('div', { className: 'gg_inline_gutter' },
                             h(GraphContinuationCell, { rails: row.outgoingRails, graphWidth })),
                           h('div', {
+                            ref: inlineCardRef,
                             className: detailMode === 'uncommitted' ? 'gg_inline_card gg_inline_card_wt' : 'gg_inline_card',
+                            style: inlineCardStyle,
                           },
                           h(DetailsDrawer, {
                             detailMode,
@@ -3980,7 +4132,14 @@ window.__ModuleLoader__.load({
                             onCommit: params => runAction('commit', params, t('wt.commit')),
                             onOpenStashDialog: () => openDialogFor('stashCreate', {}),
                             t,
-                          }))))
+                          })),
+                          h('div', {
+                            className: resizingDetailHeight ? 'gg_inline_resizer_b is-active' : 'gg_inline_resizer_b',
+                            role: 'separator',
+                            'aria-orientation': 'horizontal',
+                            onMouseDown: startDetailHeightResize,
+                            onDoubleClick: resetDetailHeight,
+                          })))
                       })),
 
                   graph?.hasMore
@@ -4708,16 +4867,18 @@ window.__ModuleLoader__.load({
 
 .gg_more_wrap { display: flex; justify-content: center; padding: 10px; }
 
-/* Inline Accordion Details (expanded directly below the clicked commit row) */
+/* Inline Accordion Details (frameless, expanded directly below the clicked commit row) */
 .gg_row.is-expanded {
   background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 15%, transparent);
 }
 .gg_inline_row {
+  position: relative;
   display: grid;
   grid-template-columns: var(--gg-graph-w, 56px) minmax(0, 1fr);
   align-items: stretch;
   width: 100%;
   background: color-mix(in srgb, var(--dsw-alias-label-primary) 2%, var(--dsw-alias-bg-base));
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
 }
 .gg_inline_gutter {
   position: relative;
@@ -4734,29 +4895,51 @@ window.__ModuleLoader__.load({
 }
 .gg_inline_card {
   min-width: 0;
-  margin: 4px 10px 8px 0;
-  border: 1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1));
-  border-radius: 8px;
-  background: var(--dsw-alias-bg-base);
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  max-height: 380px;
 }
-.gg_inline_card_wt {
-  max-height: 440px;
+.gg_inline_resizer_b {
+  position: absolute;
+  left: var(--gg-graph-w, 56px);
+  right: 0;
+  bottom: -4px;
+  height: 7px;
+  cursor: row-resize;
+  z-index: 3;
+  user-select: none;
 }
-.gg_detail { display: flex; flex-direction: column; max-height: inherit; min-height: 0; overflow: hidden; }
+.gg_inline_resizer_b::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 3px;
+  height: 1px;
+  background: transparent;
+  transition: background 0.12s ease, height 0.12s ease, top 0.12s ease;
+}
+.gg_inline_resizer_b:hover::after,
+.gg_inline_resizer_b.is-active::after {
+  top: 2px;
+  height: 2px;
+  background: var(--dsw-alias-state-business-primary, #3b82f6);
+}
+.gg_detail { display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; }
 .gg_detail_head {
   flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 10px;
-  background: var(--dsw-alias-bg-module-platform, var(--dsw-alias-bg-layer-1));
-  border-bottom: 1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1));
+  padding: 5px 10px;
+  background: transparent;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
 }
 .gg_detail_title { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; overflow: hidden; }
 .gg_detail_subj { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
@@ -4795,18 +4978,45 @@ window.__ModuleLoader__.load({
   overflow: hidden;
 }
 .gg_detail_info_files {
-  display: grid;
-  grid-template-columns: minmax(220px, 42%) minmax(0, 1fr);
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
 }
 .gg_detail_meta_pane {
+  flex: none;
   display: flex;
   flex-direction: column;
   min-height: 0;
-  min-width: 0;
+  min-width: 140px;
   overflow-y: auto;
-  border-right: 1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1));
+}
+.gg_detail_resizer {
+  position: relative;
+  flex: none;
+  width: 7px;
+  margin: 0 -3px;
+  cursor: col-resize;
+  z-index: 2;
+  user-select: none;
+}
+.gg_detail_resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 1px;
+  background: var(--dsw-alias-border-l2, var(--dsw-alias-border-l1));
+  transition: background 0.12s ease, width 0.12s ease, left 0.12s ease;
+}
+.gg_detail_resizer:hover::after,
+.gg_detail_resizer.is-active::after {
+  left: 2px;
+  width: 2px;
+  background: var(--dsw-alias-state-business-primary, #3b82f6);
 }
 .gg_detail_files_pane {
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -4815,15 +5025,15 @@ window.__ModuleLoader__.load({
 }
 @container gg (max-width: 600px) {
   .gg_detail_info_files {
-    display: flex;
     flex-direction: column;
   }
   .gg_detail_meta_pane {
-    flex: none;
+    width: 100% !important;
+    min-width: 0;
     max-height: 44%;
-    border-right: 0;
     border-bottom: 1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1));
   }
+  .gg_detail_resizer { display: none; }
   .gg_detail_files_pane {
     flex: 1 1 auto;
   }
@@ -4832,7 +5042,7 @@ window.__ModuleLoader__.load({
 
 .gg_meta_card {
   flex: 1 1 auto;
-  padding: 8px 10px;
+  padding: 8px 12px 10px 8px;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -4861,12 +5071,15 @@ window.__ModuleLoader__.load({
 }
 .gg_parent_link:hover { text-decoration: underline; }
 .gg_commit_body {
-  margin: 4px 0 0;
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: var(--dsw-alias-bg-module-platform, var(--dsw-alias-bg-layer-1));
+  margin: 6px 0 0;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 0;
+  background: transparent;
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--dsw-alias-label-primary);
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -4878,10 +5091,10 @@ window.__ModuleLoader__.load({
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 4px 8px;
+  padding: 4px 8px 4px 10px;
   font-size: 11.5px;
   color: var(--dsw-alias-label-secondary);
-  background: var(--dsw-alias-bg-layer-1);
+  background: transparent;
   border-bottom: 1px solid var(--dsw-alias-border-l1);
 }
 .gg_files_tools { display: flex; align-items: center; gap: 4px; }

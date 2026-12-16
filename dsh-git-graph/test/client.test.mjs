@@ -580,7 +580,43 @@ describe('Client Git Graph plugin', () => {
       assert.equal(inlinePanels1[0].props['data-expanded-hash'], mockGraph.commits[0].hash)
       assert.equal(byClass(withDetails, 'gg_svg_cont').length, 1, 'continuous SVG graph rails rendered alongside expanded panel')
       assert.equal(byClass(withDetails, 'gg_detail').length, 1, 'details card rendered inline')
+      assert.equal(byClass(withDetails, 'gg_detail_head').length, 0, 'no redundant top commit-message header in commit details')
+      assert.equal(byClass(withDetails, 'gg_detail_resizer').length, 1, 'draggable vertical divider rendered between commit message and file list')
+      assert.equal(byClass(withDetails, 'gg_inline_resizer_b').length, 1, 'draggable bottom edge resizer rendered on inline details')
       assert.equal(byClass(withDetails, 'gg_commit_body')[0].props.children, 'Merge feat into main\n\nDetailed body for aaaa111')
+
+      // Drag bottom edge resizer and verify strict clamping between 1/5 (20%) and 2/3 (66.67%) of page height
+      const winListeners = new Map()
+      const prevWinHeight = globalThis.window.innerHeight
+      const prevAddListener = globalThis.window.addEventListener
+      const prevRemoveListener = globalThis.window.removeEventListener
+      globalThis.window.innerHeight = 900
+      globalThis.window.addEventListener = (type, fn) => { winListeners.set(type, fn) }
+      globalThis.window.removeEventListener = (type) => { winListeners.delete(type) }
+      try {
+        const bottomResizer = byClass(withDetails, 'gg_inline_resizer_b')[0]
+        bottomResizer.props.onMouseDown({ clientY: 300, preventDefault() {}, stopPropagation() {} })
+        // Drag far down -> clamps to max 2/3 (600px of 900px = 66.67vh)
+        winListeners.get('mousemove')({ clientY: 2000 })
+        winListeners.get('mouseup')()
+        const maxDragged = renderGraphTree(props)
+        assert.match(byClass(maxDragged, 'gg_inline_card')[0].props.style.height, /66\.67vh|600px/)
+
+        // Drag far up -> clamps to min 1/5 (180px of 900px = 20.00vh)
+        byClass(maxDragged, 'gg_inline_resizer_b')[0].props.onMouseDown({ clientY: 600, preventDefault() {}, stopPropagation() {} })
+        winListeners.get('mousemove')({ clientY: -500 })
+        winListeners.get('mouseup')()
+        const minDragged = renderGraphTree(props)
+        assert.match(byClass(minDragged, 'gg_inline_card')[0].props.style.height, /20\.00vh|180px/)
+
+        // Double click resets height back to default 36%
+        byClass(minDragged, 'gg_inline_resizer_b')[0].props.onDoubleClick()
+        renderGraphTree(props)
+      } finally {
+        globalThis.window.innerHeight = prevWinHeight
+        globalThis.window.addEventListener = prevAddListener
+        globalThis.window.removeEventListener = prevRemoveListener
+      }
       assert.equal(byClass(withDetails, 'gg_diff_table').length, 0, 'no embedded diff table inside inline details')
       const commitFiles = byClass(withDetails, 'gg_ffile')
       assert.equal(commitFiles.length, 1, 'changed file row rendered in commit details')
