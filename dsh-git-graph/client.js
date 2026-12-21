@@ -639,6 +639,60 @@ window.__ModuleLoader__.load({
       return `${address}::${String(contextLines)}::${full ? '1' : '0'}`
     }
 
+    function normalizeRepoKey(repoPath) {
+      if (typeof repoPath !== 'string' || repoPath === '') return ''
+      const trimmed = repoPath.replace(/[\\/]+$/, '')
+      return trimmed === '' ? '/' : trimmed
+    }
+
+    function deleteDiffCacheForAddress(address) {
+      if (!address) return
+      const prefix = `${address}::`
+      for (const key of [...diffViewCache.keys()]) {
+        if (key.startsWith(prefix)) diffViewCache.delete(key)
+      }
+    }
+
+    function deleteWorkingDiffCache(repoPath = null) {
+      const targetRepo = repoPath ? normalizeRepoKey(repoPath) : ''
+      const workingPrefix = `${DIFF_ADDRESS_PREFIX}working/`
+      for (const key of [...diffViewCache.keys()]) {
+        if (!key.startsWith(workingPrefix)) continue
+        if (!targetRepo) {
+          diffViewCache.delete(key)
+          continue
+        }
+        const sepIdx = key.indexOf('::')
+        const addr = sepIdx >= 0 ? key.slice(0, sepIdx) : key
+        const parsed = parseDiffAddress(addr)
+        if (!parsed || normalizeRepoKey(parsed.repoPath) === targetRepo) {
+          diffViewCache.delete(key)
+        }
+      }
+    }
+
+    // Pub/sub invalidation bus so Git Graph refresh, working-tree actions, and
+    // re-clicking uncommitted files immediately reload open working-tree Diff tabs.
+    const workingDiffListeners = new Set()
+
+    function subscribeWorkingDiffInvalidation(listener) {
+      workingDiffListeners.add(listener)
+      return () => { workingDiffListeners.delete(listener) }
+    }
+
+    function invalidateWorkingDiffs({ repoPath = null, address = null } = {}) {
+      if (address) {
+        deleteDiffCacheForAddress(address)
+      } else {
+        deleteWorkingDiffCache(repoPath)
+      }
+      const event = {
+        repoPath: repoPath ? normalizeRepoKey(repoPath) : null,
+        address: address || null,
+      }
+      for (const listener of [...workingDiffListeners]) listener(event)
+    }
+
     // -----------------------------------------------------------------------
     // Independent Diff tab resource-address codec
     // Format: dsh-resource://git-graph-diff/v1/<mode>/<spec1>/<spec2>/<repo>/<file>/<old>
@@ -3127,6 +3181,7 @@ window.__ModuleLoader__.load({
       }, [cacheKey, repos, activeRepo, notRepo, graph, selectedBranches, detailMode, selectedHash, compareAnchor, commitDetails, compareData])
 
       const refreshCurrent = useCallback(() => {
+        invalidateWorkingDiffs({ repoPath: activeRepo })
         if (activeRepo) void loadGraph(activeRepo, { append: false })
         else void discoverReposForCwd()
       }, [activeRepo, discoverReposForCwd, loadGraph])
@@ -3338,6 +3393,7 @@ window.__ModuleLoader__.load({
           if (op === 'initRepo') {
             await discoverReposForCwd(res?.repoPath ?? cwd)
           } else {
+            invalidateWorkingDiffs({ repoPath: activeRepo })
             await loadGraph(activeRepo, { append: false })
             if (op === 'commit' && detailMode === 'uncommitted') {
               setDetailMode(null)
@@ -3381,7 +3437,9 @@ window.__ModuleLoader__.load({
       const openFileDiffTab = useCallback((file) => {
         if (!activeRepo || !file || !file.path) return
         let address = null
+        let isWorking = false
         if (detailMode === 'uncommitted' || file.working) {
+          isWorking = true
           address = diffAddress({
             mode: 'working',
             working: file.working || 'unstaged',
@@ -3408,7 +3466,10 @@ window.__ModuleLoader__.load({
             oldPath: file.oldPath || null,
           })
         }
-        if (address) openResourceAddress(address)
+        if (address) {
+          if (isWorking) invalidateWorkingDiffs({ repoPath: activeRepo, address })
+          openResourceAddress(address)
+        }
       }, [activeRepo, commitDetails, compareData, detailMode, openResourceAddress])
 
       // Dialog triggers
@@ -4200,8 +4261,9 @@ window.__ModuleLoader__.load({
     // Independent Full-Page Diff Tab (defaults to Side-by-Side)
     // -----------------------------------------------------------------------
 
-    function GitGraphDiffWorkspace({ address, cwd, sessionId, tabActions, openResourceFallback, t }) {
+    function GitGraphDiffWorkspace({ address, navigationRevision = null, cwd, sessionId, tabActions, openResourceFallback, t }) {
       const target = useMemo(() => parseDiffAddress(address), [address])
+      const isWorkingTarget = target?.mode === 'working'
       const prefs = useSharedPrefs()
       const initialSnapRef = useRef(undefined)
       if (initialSnapRef.current === undefined) {
@@ -4209,7 +4271,8 @@ window.__ModuleLoader__.load({
         const initContext = savedPrefs?.contextLines ?? 3
         const initFull = savedPrefs?.full ?? false
         const initKey = address ? diffCacheKey(address, initContext, initFull) : ''
-        const cachedDiff = initKey ? (diffViewCache.get(initKey) ?? null) : null
+        // Working-tree diffs are mutable on disk; never hydrate a stale cached snapshot on mount.
+        const cachedDiff = initKey && !isWorkingTarget ? (diffViewCache.get(initKey) ?? null) : null
         initialSnapRef.current = { initContext, initFull, initKey, cachedDiff }
       }
       const { initContext, initFull, initKey, cachedDiff } = initialSnapRef.current
@@ -4222,17 +4285,20 @@ window.__ModuleLoader__.load({
       const rootRef = useRef(null)
       const reqSeq = useRef(0)
       const prevAddressRef = useRef(address)
+      const prevNavRevRef = useRef(navigationRevision)
+      const pendingForceRef = useRef(false)
       const loadedKeyRef = useRef(cachedDiff ? initKey : null)
 
       // Only reset per-tab options when a mounted tab actually switches to a different address
       useEffect(() => {
         if (prevAddressRef.current === address) return
         prevAddressRef.current = address
+        prevNavRevRef.current = navigationRevision
         const saved = address ? diffTabPrefsCache.get(address) : null
         setContextLines(saved?.contextLines ?? 3)
         setFull(saved?.full ?? false)
         loadedKeyRef.current = null
-      }, [address])
+      }, [address, navigationRevision])
 
       useEffect(() => {
         if (!address) return
@@ -4241,6 +4307,8 @@ window.__ModuleLoader__.load({
 
       const loadDiff = useCallback(async (opts = {}) => {
         if (!target) {
+          reqSeq.current += 1
+          pendingForceRef.current = false
           setDiff(null)
           setLoading(false)
           setError(t('diff.invalidTarget'))
@@ -4249,9 +4317,12 @@ window.__ModuleLoader__.load({
         const nextContext = opts.contextLines ?? contextLines
         const nextFull = opts.full ?? full
         const key = diffCacheKey(address, nextContext, nextFull)
-        if (opts.force !== true) {
+        const allowCache = opts.force !== true && target.mode !== 'working'
+        if (allowCache) {
           const cached = diffViewCache.get(key)
           if (cached) {
+            reqSeq.current += 1
+            pendingForceRef.current = false
             loadedKeyRef.current = key
             setDiff(cached)
             setError(null)
@@ -4285,7 +4356,7 @@ window.__ModuleLoader__.load({
           }
           const res = await api(payload)
           if (seq !== reqSeq.current) return
-          if (!(nextContext === 'all' && res.fullContext !== true)) {
+          if (target.mode !== 'working' && !(nextContext === 'all' && res.fullContext !== true)) {
             setBoundedCache(diffViewCache, key, res, 80)
           }
           loadedKeyRef.current = key
@@ -4295,7 +4366,10 @@ window.__ModuleLoader__.load({
           setError(err instanceof Error ? err.message : String(err))
           setDiff(null)
         } finally {
-          if (seq === reqSeq.current) setLoading(false)
+          if (seq === reqSeq.current) {
+            pendingForceRef.current = false
+            setLoading(false)
+          }
         }
       }, [address, contextLines, cwd, full, t, target])
 
@@ -4306,11 +4380,39 @@ window.__ModuleLoader__.load({
         void loadDiff()
       }, [currentCacheKey, loadDiff])
 
-      const refreshDiff = useCallback(() => {
-        if (currentCacheKey) diffViewCache.delete(currentCacheKey)
+      // Reload mounted working-tree diff tabs when Git Graph refreshes, runs a
+      // git action, or re-opens this working file.
+      useEffect(() => {
+        if (!isWorkingTarget || !target) return undefined
+        const targetRepo = normalizeRepoKey(target.repoPath)
+        return subscribeWorkingDiffInvalidation((event) => {
+          if (event.address && event.address !== address) return
+          if (!event.address && event.repoPath && event.repoPath !== targetRepo) return
+          pendingForceRef.current = true
+          loadedKeyRef.current = null
+          void loadDiff({ force: true })
+        })
+      }, [address, isWorkingTarget, loadDiff, target])
+
+      // Also refresh a mounted working-tree diff tab if DSH re-navigates to the
+      // same resource address (bumping navigation.revision) from another caller.
+      useEffect(() => {
+        if (prevNavRevRef.current === navigationRevision) return
+        prevNavRevRef.current = navigationRevision
+        if (!isWorkingTarget || !currentCacheKey) return
+        if (pendingForceRef.current) {
+          pendingForceRef.current = false
+          return
+        }
         loadedKeyRef.current = null
         void loadDiff({ force: true })
-      }, [currentCacheKey, loadDiff])
+      }, [currentCacheKey, isWorkingTarget, loadDiff, navigationRevision])
+
+      const refreshDiff = useCallback(() => {
+        if (address) deleteDiffCacheForAddress(address)
+        loadedKeyRef.current = null
+        void loadDiff({ force: true })
+      }, [address, loadDiff])
 
       useEffect(() => {
         if (!tabActions || typeof tabActions.bindCommands !== 'function') return undefined
@@ -4417,8 +4519,9 @@ window.__ModuleLoader__.load({
       const tabInfo = typeof useTabInfo === 'function' ? useTabInfo() : null
       const tabActions = tabInfo?.tab?.actions ?? null
       const address = tabInfo?.tab?.navigation?.address || tabInfo?.tab?.contentId || props.address || ''
+      const navigationRevision = tabInfo?.tab?.navigation?.revision ?? null
       return h(PaneErrorBoundary, { t },
-        h(GitGraphDiffWorkspace, { address, cwd, sessionId, tabActions, openResourceFallback, t }))
+        h(GitGraphDiffWorkspace, { address, navigationRevision, cwd, sessionId, tabActions, openResourceFallback, t }))
     }
 
     function GitGraphDiffTabTitle(props) {

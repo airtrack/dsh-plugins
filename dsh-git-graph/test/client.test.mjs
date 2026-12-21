@@ -953,4 +953,329 @@ describe('Client Git Graph plugin', () => {
       globalThis.fetch = prevFetch
     }
   })
+
+  it('refreshes uncommitted working-tree diffs from Git Graph refresh, Diff tab refresh, file reopen, and git actions without stale cache', async () => {
+    let hookStates = []
+    let hookIndex = 0
+    let pendingEffects = []
+    const depsChanged = (a, b) => !a || !b || a.length !== b.length || b.some((d, i) => d !== a[i])
+
+    const statefulReact = {
+      Component: ComponentShim,
+      Fragment: FragmentShim,
+      createElement: ReactShim.createElement,
+      useState(initial) {
+        const states = hookStates
+        const idx = hookIndex++
+        if (!(idx in states)) states[idx] = typeof initial === 'function' ? initial() : initial
+        return [states[idx], next => { states[idx] = typeof next === 'function' ? next(states[idx]) : next }]
+      },
+      useMemo(factory, deps) {
+        const states = hookStates
+        const idx = hookIndex++
+        const prev = states[idx]
+        if (!prev || depsChanged(prev.deps, deps)) states[idx] = { deps, value: factory() }
+        return states[idx].value
+      },
+      useCallback(fn, deps) {
+        const states = hookStates
+        const idx = hookIndex++
+        const prev = states[idx]
+        if (!prev || depsChanged(prev.deps, deps)) states[idx] = { deps, value: fn }
+        return states[idx].value
+      },
+      useRef(initial) {
+        const states = hookStates
+        const idx = hookIndex++
+        if (!(idx in states)) states[idx] = { current: initial }
+        return states[idx]
+      },
+      useEffect(fn, deps) {
+        const states = hookStates
+        const idx = hookIndex++
+        const prev = states[idx]
+        if (!prev || depsChanged(prev.deps, deps)) {
+          const prevCleanup = prev?.cleanup
+          const entry = { deps, cleanup: null }
+          states[idx] = entry
+          pendingEffects.push(() => {
+            if (typeof prevCleanup === 'function') prevCleanup()
+            const cleanup = fn()
+            entry.cleanup = typeof cleanup === 'function' ? cleanup : null
+          })
+        }
+      },
+      useSyncExternalStore(_sub, getSnap) {
+        return getSnap()
+      },
+    }
+
+    const collectText = (root) => {
+      const chunks = []
+      const visit = (node) => {
+        if (typeof node === 'string' || typeof node === 'number') {
+          chunks.push(String(node))
+          return
+        }
+        if (Array.isArray(node)) {
+          for (const item of node) visit(item)
+          return
+        }
+        if (node && typeof node === 'object' && node.props && node.props.children !== undefined) {
+          visit(node.props.children)
+        }
+      }
+      visit(root)
+      return chunks.join('')
+    }
+
+    let workingText = 'const value = "v1"'
+    const fetchLog = []
+    const prevFetch = globalThis.fetch
+    globalThis.fetch = async (_url, init) => {
+      const req = JSON.parse(init.body)
+      fetchLog.push(req)
+      let value
+      if (req.op === 'discover') {
+        value = { sessionCwd: '/mock/repo', primaryRepo: '/mock/repo', repos: [{ path: '/mock/repo', name: 'repo', relative: '.', isPrimary: true }] }
+      } else if (req.op === 'graph') {
+        value = {
+          repoPath: '/mock/repo',
+          repoName: 'repo',
+          status: {
+            headOid: 'aaaa1111bbbb2222cccc3333dddd4444eeee5555',
+            headBranch: 'main',
+            detached: false,
+            unborn: false,
+            upstream: null,
+            ahead: 0,
+            behind: 0,
+            operation: null,
+            staged: [],
+            unstaged: [{ path: 'work.js', status: 'M', code: '.M' }],
+            untracked: [],
+            conflicts: [],
+            totalChanges: 1,
+          },
+          branches: [{ name: 'main', hash: 'aaaa1111bbbb2222cccc3333dddd4444eeee5555', current: true, upstream: null }],
+          remoteBranches: [],
+          tags: [],
+          remotes: [],
+          stashes: [],
+          commits: [{
+            hash: 'aaaa1111bbbb2222cccc3333dddd4444eeee5555',
+            shortHash: 'aaaa111',
+            parents: [],
+            author: 'Alice',
+            authorEmail: 'alice@example.com',
+            authorDate: 1700000000,
+            committer: 'Alice',
+            committerEmail: 'alice@example.com',
+            date: 1700000000,
+            subject: 'Initial commit',
+            isStash: false,
+            refs: [{ type: 'head', name: 'main', current: true, upstream: null }],
+          }],
+          hasMore: false,
+          skip: 0,
+          limit: 200,
+          order: 'date',
+        }
+      } else if (req.op === 'fileDiff') {
+        value = {
+          filePath: req.filePath,
+          oldPath: null,
+          binary: false,
+          truncated: false,
+          fullContext: req.contextLines === 'all',
+          hunks: [{
+            header: '@@ -1,1 +1,1 @@',
+            oldStart: 1,
+            oldCount: 1,
+            newStart: 1,
+            newCount: 1,
+            lines: [
+              { type: 'del', oldNum: 1, newNum: null, text: 'const value = "base"' },
+              { type: 'add', oldNum: null, newNum: 1, text: workingText },
+            ],
+          }],
+        }
+      } else {
+        value = { output: 'ok' }
+      }
+      return { ok: true, status: 200, async json() { return { ok: true, value } } }
+    }
+
+    try {
+      const pluginInst = captured.factory((spec) => {
+        if (spec === 'react') return statefulReact
+        throw new Error(`Unexpected require(${spec})`)
+      })
+      const env = fakeCtx()
+      pluginInst.apply(env.ctx)
+      const bodyComp = env.registrations.find(r => r.options.name === 'sidebar.right.pane.tab' && r.options.key === '@local/dsh-git-graph').component
+      const diffBodyComp = env.registrations.find(r => r.options.name === 'sidebar.right.pane.tab' && r.options.key === '@local/dsh-git-graph/diff').component
+
+      const makeMount = (RootComp, rootNames) => {
+        const instanceStates = []
+        const render = (props) => {
+          hookStates = instanceStates
+          hookIndex = 0
+          pendingEffects = []
+          const root = RootComp(props)
+          const expand = (el) => {
+            if (!el || typeof el !== 'object') return el
+            if (Array.isArray(el)) return el.map(expand)
+            if (typeof el.type === 'function') {
+              if (el.type.prototype?.render) return expand(new el.type(el.props).render())
+              const isRoot = rootNames.has(el.type.name)
+              if (!isRoot) {
+                const prevS = hookStates; const prevI = hookIndex; const prevP = pendingEffects
+                hookStates = []; hookIndex = 0; pendingEffects = []
+                const out = expand(el.type(el.props))
+                hookStates = prevS; hookIndex = prevI; pendingEffects = prevP
+                return out
+              }
+              return expand(el.type(el.props))
+            }
+            return el.props?.children !== undefined ? { ...el, props: { ...el.props, children: expand(el.props.children) } } : el
+          }
+          const tree = expand(root)
+          const todo = [...pendingEffects]
+          pendingEffects = []
+          for (const fn of todo) fn()
+          return tree
+        }
+        const unmount = () => {
+          for (const entry of instanceStates) {
+            if (entry && typeof entry.cleanup === 'function') entry.cleanup()
+          }
+        }
+        return { render, unmount }
+      }
+
+      const graphMount = makeMount(bodyComp, new Set(['GitGraphWorkspace', 'GitGraphTabBody']))
+      const opened = []
+      const graphProps = {
+        t: translate,
+        sessionId: 's1',
+        useSessions: sel => sel({ byId: { s1: { cwd: '/mock/repo' } }, projectionsBySession: {} }),
+        useTabInfo: () => ({
+          tab: {
+            actions: {
+              bindCommands: () => () => {},
+              openResource: (addr) => { opened.push(addr) },
+            },
+          },
+        }),
+      }
+
+      // Mount Git Graph, load graph, expand Uncommitted Changes, click work.js
+      graphMount.render(graphProps)
+      await new Promise(r => setTimeout(r, 15))
+      graphMount.render(graphProps)
+      await new Promise(r => setTimeout(r, 15))
+      const loadedGraph = graphMount.render(graphProps)
+      byClass(loadedGraph, 'gg_row')[0].props.onClick({ metaKey: false, ctrlKey: false, shiftKey: false })
+      const withWt = graphMount.render(graphProps)
+      const wtFileRow = byClass(withWt, 'gg_ffile')[0]
+      wtFileRow.props.onClick()
+      assert.equal(opened.length, 1)
+      const workingAddr = opened[0]
+      assert.ok(workingAddr.startsWith('dsh-resource://git-graph-diff/v1/working/unstaged/worktree/'))
+
+      // Mount working-tree Diff tab (keepMounted)
+      let navRev = 1
+      const makeDiffProps = () => ({
+        t: translate,
+        sessionId: 's1',
+        useSessions: sel => sel({ byId: { s1: { cwd: '/mock/repo' } }, projectionsBySession: {} }),
+        useTabInfo: () => ({
+          tab: {
+            contentId: workingAddr,
+            navigation: { address: workingAddr, revision: navRev },
+            actions: { bindCommands: () => () => {}, openResource: () => {} },
+          },
+        }),
+      })
+      const diffMount = makeMount(diffBodyComp, new Set(['GitGraphDiffWorkspace', 'GitGraphDiffTabBody']))
+      diffMount.render(makeDiffProps())
+      await new Promise(r => setTimeout(r, 15))
+      const diffV1 = diffMount.render(makeDiffProps())
+      assert.ok(collectText(diffV1).includes('"v1"'), 'initial working diff renders v1')
+
+      // 1. Modify local file -> click Git Graph toolbar Refresh button -> open Diff tab reloads live!
+      workingText = 'const value = "v2"'
+      const graphRefreshBtn = byClass(withWt, 'gg_iconbtn').find(b => b.props.title === 'common.refresh')
+      assert.ok(graphRefreshBtn, 'Git Graph refresh button exists')
+      graphRefreshBtn.props.onClick()
+      await new Promise(r => setTimeout(r, 15))
+      const diffV2 = diffMount.render(makeDiffProps())
+      assert.ok(collectText(diffV2).includes('"v2"'), 'Git Graph refresh reloads mounted working-tree diff tab to v2')
+
+      // 2. Modify local file -> click Diff tab Refresh button -> updates to v3, and switching context stays fresh (never stale cache)!
+      workingText = 'const value = "v3"'
+      const diffRefreshBtn = byClass(diffV2, 'gg_iconbtn').find(b => b.props.title === 'common.refresh')
+      assert.ok(diffRefreshBtn, 'Diff tab refresh button exists')
+      diffRefreshBtn.props.onClick()
+      await new Promise(r => setTimeout(r, 15))
+      const diffV3 = diffMount.render(makeDiffProps())
+      assert.ok(collectText(diffV3).includes('"v3"'), 'Diff tab refresh reloads working-tree diff to v3')
+
+      workingText = 'const value = "v3-all"'
+      const ctxSelect = byClass(diffV3, 'gg_select_sm')[0]
+      ctxSelect.props.onChange({ target: { value: 'all' } })
+      diffMount.render(makeDiffProps())
+      await new Promise(r => setTimeout(r, 15))
+      const diffV3All = diffMount.render(makeDiffProps())
+      assert.ok(collectText(diffV3All).includes('"v3-all"'), 'switching context to all loads fresh working diff')
+
+      workingText = 'const value = "v3-ctx3"'
+      byClass(diffV3All, 'gg_select_sm')[0].props.onChange({ target: { value: '3' } })
+      diffMount.render(makeDiffProps())
+      await new Promise(r => setTimeout(r, 15))
+      const diffV3Back = diffMount.render(makeDiffProps())
+      assert.ok(collectText(diffV3Back).includes('"v3-ctx3"'), 'switching context back to 3 never serves stale cached working diff')
+
+      // 3. Modify local file -> click the same file in Git Graph Uncommitted Changes (with nav revision bump) -> reloads ONCE!
+      workingText = 'const value = "v4"'
+      const fileDiffCountBeforeReclick = fetchLog.filter(r => r.op === 'fileDiff').length
+      const withWtLatest = graphMount.render(graphProps)
+      byClass(withWtLatest, 'gg_ffile')[0].props.onClick()
+      navRev += 1
+      diffMount.render(makeDiffProps())
+      await new Promise(r => setTimeout(r, 15))
+      const diffV4 = diffMount.render(makeDiffProps())
+      assert.ok(collectText(diffV4).includes('"v4"'), 're-clicking file in Uncommitted Changes reloads open working diff tab to v4')
+      assert.equal(
+        fetchLog.filter(r => r.op === 'fileDiff').length,
+        fileDiffCountBeforeReclick + 1,
+        're-clicking file deduplicates invalidation + navigation.revision into a single fileDiff fetch',
+      )
+
+      // 4. Stage action in Git Graph -> reloads open working-tree diff tab!
+      workingText = 'const value = "v5-after-action"'
+      const stageBtn = byClass(withWtLatest, 'gg_fbtn').find(b => b.props.title === 'wt.stage')
+      assert.ok(stageBtn, 'stage button rendered on unstaged file')
+      stageBtn.props.onClick({ stopPropagation() {} })
+      await new Promise(r => setTimeout(r, 15))
+      const diffV5 = diffMount.render(makeDiffProps())
+      assert.ok(collectText(diffV5).includes('"v5-after-action"'), 'mutating git action reloads open working-tree diff tab')
+
+      // 5. Close (unmount) Diff tab -> modify file -> reopen Diff tab -> fetches fresh v6 instead of stale cache!
+      diffMount.unmount()
+      workingText = 'const value = "v6-reopened"'
+      const diffMountReopened = makeMount(diffBodyComp, new Set(['GitGraphDiffWorkspace', 'GitGraphDiffTabBody']))
+      diffMountReopened.render(makeDiffProps())
+      await new Promise(r => setTimeout(r, 15))
+      const diffV6 = diffMountReopened.render(makeDiffProps())
+      assert.ok(collectText(diffV6).includes('"v6-reopened"'), 'reopening a working-tree diff tab always fetches fresh diff')
+
+      diffMountReopened.unmount()
+      graphMount.unmount()
+      for (const effect of env.effects) effect.dispose()
+    } finally {
+      globalThis.fetch = prevFetch
+    }
+  })
 })

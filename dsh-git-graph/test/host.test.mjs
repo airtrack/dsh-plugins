@@ -240,11 +240,19 @@ describe('Host Git Graph API', () => {
     assert.equal(st1.unstaged.length, 1)
     assert.equal(st1.untracked.length, 1)
 
-    // Working tree diffs (unstaged + untracked + full-file context 'all')
+    // Working tree diffs (unstaged + untracked + repeated edits + full-file context 'all')
     const unstagedDiff = await dispatch({ op: 'fileDiff', cwd: repoDir, working: 'unstaged', filePath: 'README.md' })
     assert.ok(unstagedDiff.hunks[0].lines.some(l => l.type === 'add' && l.text === 'Working edit'))
+    await fsp.writeFile(path.join(repoDir, 'README.md'), '# Project\nWorking edit v2\n')
+    const unstagedDiffV2 = await dispatch({ op: 'fileDiff', cwd: repoDir, working: 'unstaged', filePath: 'README.md' })
+    assert.ok(unstagedDiffV2.hunks[0].lines.some(l => l.type === 'add' && l.text === 'Working edit v2'))
+    assert.ok(!unstagedDiffV2.hunks[0].lines.some(l => l.text === 'Working edit'))
     const untrackedDiff = await dispatch({ op: 'fileDiff', cwd: repoDir, working: 'untracked', filePath: 'new-untracked.txt' })
     assert.equal(untrackedDiff.hunks[0].lines.length, 2)
+    await fsp.writeFile(path.join(repoDir, 'new-untracked.txt'), 'hello\nworld\nthird\n')
+    const untrackedDiffV2 = await dispatch({ op: 'fileDiff', cwd: repoDir, working: 'untracked', filePath: 'new-untracked.txt' })
+    assert.equal(untrackedDiffV2.hunks[0].lines.length, 3)
+    assert.equal(untrackedDiffV2.hunks[0].lines[2].text, 'third')
 
     // Full-file context ('all') returns all lines of a multi-line file in a single hunk
     const thirtyLines = Array.from({ length: 30 }, (_, i) => `line-${i + 1}`)

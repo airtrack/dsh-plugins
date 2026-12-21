@@ -730,6 +730,10 @@ export function parseUnifiedDiff(rawDiff) {
 
   for (let idx = 0; idx < lines.length; idx += 1) {
     const line = lines[idx]
+    if (line.startsWith('diff --git ')) {
+      currentHunk = null
+      continue
+    }
     if (/^Binary files .* differ$/.test(line) || line === 'GIT binary patch') {
       binary = true
       continue
