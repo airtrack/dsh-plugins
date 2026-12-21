@@ -21,10 +21,18 @@ import { copyFile, mkdir, open, readFile, rename, stat, unlink, writeFile } from
 import { join } from 'node:path'
 import { AcpConnection, AcpError, permissionResponse, readTextFileWithin, writeTextFileWithin } from './acp.js'
 import { applyEditsToChunks, normalizeMarkdownFileLinksWithEdits } from './markdown-links.js'
-import { presentToolCall, presentToolResult } from './tool-presentation.js'
+import { presentToolCall, presentToolResult, stripToolContentImageData } from './tool-presentation.js'
 
 const PLUGIN_ID = 'acp-client'
 const TOOL_NAME = 'acp'
+
+/** Request projection target when encoding images for external ACP agents over NDJSON. */
+const ACP_PROMPT_IMAGE_TARGET = {
+  width: 2048,
+  height: 2048,
+  maxImageBytes: 4 * 1024 * 1024,
+  imageTargetBytes: 1.5 * 1024 * 1024,
+}
 
 /** Capabilities advertised during ACP `initialize`. */
 const CLIENT_CAPABILITIES = {
@@ -217,21 +225,83 @@ function mergeToolCall(base, update) {
   return merged
 }
 
+/** Normalize an image MIME type string (accepting the common `image/jpg` alias). */
+function normalizeImageMediaType(mediaType) {
+  const lower = String(mediaType ?? '').split(';', 1)[0].trim().toLowerCase()
+  return lower === 'image/jpg' ? 'image/jpeg' : lower
+}
+
+/** Decode a base64 image payload from an ACP message/tool block, returning undefined if malformed. */
+function decodeBase64Payload(data) {
+  if (typeof data !== 'string') return undefined
+  const compact = data.replace(/\s+/gu, '')
+  if (compact.length === 0 || compact.length % 4 !== 0) return undefined
+  if (!/^[A-Za-z0-9+/]*={0,2}$/u.test(compact)) return undefined
+  const buffer = Buffer.from(compact, 'base64')
+  return buffer.byteLength > 0 ? new Uint8Array(buffer) : undefined
+}
+
+/** Normalize persisted prompt capabilities. */
+function normalizePromptCapabilities(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  if (typeof raw.image !== 'boolean') return undefined
+  return { image: raw.image }
+}
+
+/** Extract prompt capabilities from an initialized ACP connection. */
+function promptCapabilitiesOf(connection) {
+  if (connection?.initialized !== true) return undefined
+  const pc = connection.agentCapabilities?.promptCapabilities
+  return { image: pc !== null && typeof pc === 'object' && pc.image === true }
+}
+
+/** Whether an ACP tool content list contains any inline image block. */
+function contentHasImage(content) {
+  if (!Array.isArray(content)) return false
+  for (const entry of content) {
+    if (entry === null || typeof entry !== 'object') continue
+    const payload = entry.type === 'content' || entry.content !== undefined ? entry.content : entry
+    if (payload !== null && typeof payload === 'object' && payload.type === 'image') return true
+  }
+  return false
+}
+
+/** Whether an incoming ACP session/update carries an inline image that needs async storage. */
+function updateHasImage(update) {
+  if (update === null || typeof update !== 'object') return false
+  if (update.sessionUpdate === 'agent_message_chunk') {
+    return update.content !== null && typeof update.content === 'object' && update.content.type === 'image'
+  }
+  if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+    return contentHasImage(update.content)
+  }
+  return false
+}
+
+/** Build an Error with an optional DSH gateway error code. */
+function codedError(code, message) {
+  const error = new Error(message)
+  if (code !== undefined) error.code = code
+  return error
+}
+
 /**
  * One tool result content block from an ACP update's content list. Agents
  * differ in whether a content entry carries the `type: 'content'` tag, so a
  * bare `{ content }` entry is accepted too.
  */
-function toolResultContent(update) {
+function toolResultContent(update, savedByBlock) {
   const blocks = []
   for (const entry of Array.isArray(update.content) ? update.content : []) {
     if (entry === null || typeof entry !== 'object') continue
-    const content = entry.type === 'content' || entry.content !== undefined ? entry.content : undefined
+    const content = entry.type === 'content' || entry.content !== undefined ? entry.content : (entry.type === 'image' ? entry : undefined)
     if (content !== null && typeof content === 'object') {
       if (content.type === 'text') {
         blocks.push({ type: 'text', text: String(content.text ?? '') })
       } else if (content.type === 'image') {
-        blocks.push({ type: 'text', text: `[image: ${content.mimeType ?? 'unknown'}]` })
+        const ref = savedByBlock?.get(content)
+        if (ref !== undefined) blocks.push({ type: 'image', attachment: ref })
+        else blocks.push({ type: 'text', text: `[image: ${content.mimeType ?? 'unknown'}]` })
       } else {
         blocks.push({ type: 'text', text: JSON.stringify(content) })
       }
@@ -290,13 +360,13 @@ function backgroundTaskOf(update) {
 }
 
 /** The compact presentation payload a tool card renders. */
-function toolMeta(update) {
+function toolMeta(update, savedByBlock) {
   return {
     acp: {
       title: update.title ?? undefined,
       kind: update.kind ?? undefined,
       status: update.status ?? undefined,
-      content: Array.isArray(update.content) ? update.content : undefined,
+      content: stripToolContentImageData(update.content, savedByBlock),
       rawInput: update.rawInput ?? undefined,
       rawOutput: update.rawOutput ?? undefined,
       locations: Array.isArray(update.locations) ? update.locations : undefined,
@@ -331,6 +401,7 @@ function normalizeMappingEntry(dshSessionId, entry) {
   const modelLabel = typeof entry.modelLabel === 'string' && entry.modelLabel !== ''
     ? entry.modelLabel
     : derivedLabel
+  const promptCapabilities = normalizePromptCapabilities(entry.promptCapabilities)
   const createdAt = typeof entry.createdAt === 'number' ? entry.createdAt : Date.now()
   const updatedAt = typeof entry.updatedAt === 'number' ? entry.updatedAt : createdAt
   return {
@@ -346,10 +417,11 @@ function normalizeMappingEntry(dshSessionId, entry) {
     ...(modesExplicit === undefined ? {} : { modesExplicit }),
     ...(currentModeId === undefined ? {} : { currentModeId }),
     ...(typeof modelLabel === 'string' && modelLabel !== '' ? { modelLabel } : {}),
+    ...(promptCapabilities === undefined ? {} : { promptCapabilities }),
   }
 }
 
-/** Parse `sessions.json` content into normalized session and tombstone maps. */
+/** Parse `sessions.json` content into normalized session, tombstone, and capability maps. */
 function parseSessionsStore(raw) {
   const store = JSON.parse(raw)
   if (store === null || typeof store !== 'object' || Array.isArray(store)) {
@@ -369,7 +441,14 @@ function parseSessionsStore(raw) {
       }
     }
   }
-  return { sessions, detached }
+  const backendCapabilities = new Map()
+  if (store.backendCapabilities !== null && typeof store.backendCapabilities === 'object' && !Array.isArray(store.backendCapabilities)) {
+    for (const [backendId, caps] of Object.entries(store.backendCapabilities)) {
+      const normalized = normalizePromptCapabilities(caps)
+      if (normalized !== undefined) backendCapabilities.set(backendId, normalized)
+    }
+  }
+  return { sessions, detached, backendCapabilities }
 }
 
 /** Validate one agent configuration entry. */
@@ -443,6 +522,10 @@ export class AcpManager {
   #dirtyMappings = new Set()
   /** Session ids explicitly detached by this process (tombstones across hosts). */
   #detachedIds = new Map()
+  /** Cached ACP `promptCapabilities` per backend id across restarts. */
+  #backendCapabilities = new Map()
+  /** Session-scoped staged image uploads waiting for a prompt to consume them. */
+  #stagedImages = new Map()
   #syncPromise = undefined
   /** @type {Map<string, BackendRuntime>} */
   #runtimes = new Map()
@@ -493,11 +576,13 @@ export class AcpManager {
     this.#mappings.clear()
     this.#detachedIds.clear()
     this.#dirtyMappings.clear()
+    this.#backendCapabilities.clear()
     const disk = await this.#readDiskSessions({ backupCorrupt: true })
     this.#sessionsStat = disk.stat
     if (!disk.corrupt) {
       for (const [id, mapping] of disk.sessions) this.#mappings.set(id, mapping)
       for (const [id, at] of disk.detached) this.#detachedIds.set(id, at)
+      for (const [backendId, caps] of disk.backendCapabilities) this.#backendCapabilities.set(backendId, caps)
     }
     this.#installLifecycleHooks()
     for (const id of this.#mappings.keys()) this.#installAgentGuard(id)
@@ -529,7 +614,7 @@ export class AcpManager {
       }
       const disk = await this.#readDiskSessions({ backupCorrupt: false })
       if (disk.corrupt || !disk.exists) return
-      this.#mergeDiskState(disk.sessions, disk.detached)
+      this.#mergeDiskState(disk.sessions, disk.detached, disk.backendCapabilities)
       this.#sessionsStat = disk.stat
       for (const id of this.#mappings.keys()) this.#installAgentGuard(id)
     })().finally(() => {
@@ -745,6 +830,8 @@ export class AcpManager {
     }
 
     const now = Date.now()
+    const promptCapabilities = promptCapabilitiesOf(runtime.connection)
+    if (promptCapabilities !== undefined) this.#backendCapabilities.set(backendId, promptCapabilities)
     const mapping = {
       dshSessionId: sessionId,
       backendId,
@@ -752,6 +839,7 @@ export class AcpManager {
       cwd,
       createdAt: now,
       updatedAt: now,
+      ...(promptCapabilities === undefined ? {} : { promptCapabilities }),
     }
     this.#detachedIds.delete(sessionId)
     this.#mappings.set(sessionId, mapping)
@@ -759,6 +847,7 @@ export class AcpManager {
     await this.#saveMappings()
 
     const record = this.#recordFor(mapping)
+    if (promptCapabilities !== undefined) record.promptCapabilities = promptCapabilities
     record.configOptions = normalizeConfigOptions(created.configOptions)
     const explicitModes = normalizeModes(created.modes)
     record.modesExplicit = explicitModes !== null
@@ -813,12 +902,207 @@ export class AcpManager {
     }
     this.#guards.get(sessionId)?.()
     this.#guards.delete(sessionId)
+    this.#stagedImages.delete(sessionId)
     this.#records.delete(sessionId)
     this.#mappings.delete(sessionId)
     this.#dirtyMappings.delete(sessionId)
     this.#detachedIds.set(sessionId, Date.now())
     await this.#saveMappings()
     return this.stateView(sessionId)
+  }
+
+  /** Deployment image limits from `ctx.attachments`, or null when unavailable. */
+  imageLimits() {
+    const attachments = this.#attachmentsService()
+    const limits = attachments?.imageLimits
+    if (limits === undefined || limits === null) return null
+    return {
+      maxImageBytes: limits.maxImageBytes,
+      maxImagesPerMessage: limits.maxImagesPerMessage,
+      maxMessageImageBytes: limits.maxMessageImageBytes,
+      maxImagePixels: limits.maxImagePixels,
+      maxImageDimension: limits.maxImageDimension,
+      mediaTypes: Array.isArray(limits.mediaTypes) ? [...limits.mediaTypes] : [],
+    }
+  }
+
+  /**
+   * Validate, normalize, and store one uploaded image under a session-scoped
+   * staging receipt so a later `prompt()` can reference it without trusting
+   * caller-supplied attachment ids.
+   * @param {string} sessionId
+   * @param {{ data: Uint8Array, mediaType: string, name?: string }} input
+   */
+  async stageImage(sessionId, { data, mediaType, name }) {
+    if (this.#disposed) throw codedError('session/not-found', 'ACP manager is disposed')
+    await this.syncMappings()
+    const mapping = this.#mappings.get(sessionId)
+    if (mapping === undefined) throw codedError('session/not-found', 'the session does not use an ACP agent')
+    if (this.isArchived(sessionId)) {
+      throw codedError('session/archived', 'this session is archived and must be unarchived before running')
+    }
+    const attachments = this.#attachmentsService()
+    if (attachments === undefined) {
+      throw codedError('session/attachment-invalid', 'image attachments are not available on this host')
+    }
+    const caps = this.#effectiveCapabilities(mapping)
+    if (caps.image === false) {
+      throw codedError('session/attachment-invalid', 'this ACP agent does not support image input')
+    }
+    const limits = attachments.imageLimits
+    const normalizedType = normalizeImageMediaType(mediaType)
+    if (!Array.isArray(limits?.mediaTypes) || !limits.mediaTypes.includes(normalizedType)) {
+      throw codedError('session/attachment-invalid', `Image type ${mediaType || 'unknown'} is not accepted.`)
+    }
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data ?? 0)
+    if (bytes.byteLength === 0) {
+      throw codedError('session/attachment-invalid', 'image upload is empty')
+    }
+    const maxSingle = Math.min(limits.maxImageBytes, limits.maxMessageImageBytes)
+    if (bytes.byteLength > maxSingle) {
+      throw codedError('session/attachment-invalid', 'image exceeds the maximum allowed size')
+    }
+    let refs
+    try {
+      refs = await attachments.saveImages([{
+        data: bytes,
+        mediaType: normalizedType,
+        ...(typeof name === 'string' && name.trim() !== '' ? { name: name.trim() } : {}),
+      }])
+    } catch (error) {
+      throw codedError('session/attachment-invalid', String(error?.message ?? error))
+    }
+    const ref = refs?.[0]
+    if (ref === undefined) throw codedError('session/attachment-invalid', 'failed to store image attachment')
+    const receiptId = `acp-img-${randomUUID()}`
+    let bucket = this.#stagedImages.get(sessionId)
+    if (bucket === undefined) {
+      bucket = new Map()
+      this.#stagedImages.set(sessionId, bucket)
+    }
+    bucket.set(receiptId, {
+      attachment: ref,
+      encodedBytes: bytes.byteLength,
+      createdAt: Date.now(),
+    })
+    return { receiptId, image: ref }
+  }
+
+  /** Discard one staged image receipt before it is submitted. */
+  deleteStagedImage(sessionId, receiptId) {
+    const bucket = this.#stagedImages.get(sessionId)
+    if (bucket === undefined) return false
+    const deleted = bucket.delete(String(receiptId ?? ''))
+    if (bucket.size === 0) this.#stagedImages.delete(sessionId)
+    return deleted
+  }
+
+  /**
+   * Admit native `sessionController.prompt` content blocks (text, encoded or
+   * stored images, and DSH file-upload image receipts) into ordered durable
+   * prompt parts suitable for `manager.prompt()`.
+   * @param {string} sessionId
+   * @param {unknown} rawContent
+   */
+  async admitNativePromptContent(sessionId, rawContent) {
+    await this.syncMappings()
+    const mapping = this.#mappings.get(sessionId)
+    if (mapping === undefined) throw codedError('session/not-found', 'the session does not use an ACP agent')
+    if (!Array.isArray(rawContent) || rawContent.length === 0) {
+      throw codedError('session/attachment-invalid', 'prompt is empty')
+    }
+    const admissionParts = []
+    let hasImage = false
+    let hasText = false
+    const fileUploads = this.#ctx.get?.('fileUploads')
+    const liveAgent = this.#ctx.agents?.get?.(sessionId)
+
+    for (const part of rawContent) {
+      if (part === null || typeof part !== 'object') continue
+      if (part.type === 'text') {
+        const text = String(part.text ?? '')
+        if (text.trim() !== '') hasText = true
+        admissionParts.push({ type: 'text', text })
+        continue
+      }
+      if (part.type === 'image') {
+        hasImage = true
+        if (part.attachment !== undefined && part.attachment !== null && typeof part.attachment === 'object') {
+          admissionParts.push({
+            type: 'image',
+            attachment: part.attachment,
+            encodedBytes: Number(part.encodedBytes ?? part.attachment.bytes ?? 0) || 0,
+          })
+        } else {
+          admissionParts.push({
+            type: 'image',
+            mediaType: normalizeImageMediaType(part.mediaType),
+            data: String(part.data ?? ''),
+            ...(typeof part.name === 'string' ? { name: part.name } : {}),
+          })
+        }
+        continue
+      }
+      if (part.type === 'file' && typeof part.receiptId === 'string' && fileUploads !== undefined && liveAgent !== undefined) {
+        const resolved = fileUploads.resolve?.(liveAgent, part.receiptId)
+        if (resolved?.type === 'image' && resolved.attachment !== undefined) {
+          hasImage = true
+          admissionParts.push({
+            type: 'image',
+            attachment: resolved.attachment,
+            encodedBytes: Number(resolved.encodedBytes ?? resolved.attachment.bytes ?? 0) || 0,
+          })
+          continue
+        }
+        throw codedError('session/attachment-invalid', 'ACP agents accept text and image prompts only')
+      }
+      throw codedError('session/attachment-invalid', 'ACP agents accept text and image prompts only')
+    }
+
+    if (!hasText && !hasImage) {
+      throw codedError('session/attachment-invalid', 'prompt is empty')
+    }
+    if (!hasImage) {
+      return admissionParts.filter(part => part.type === 'text' && part.text.trim() !== '')
+    }
+    const attachments = this.#attachmentsService()
+    if (attachments === undefined) {
+      throw codedError('session/attachment-invalid', 'image attachments are not available on this host')
+    }
+    const caps = this.#effectiveCapabilities(mapping)
+    if (caps.image === false) {
+      throw codedError('session/attachment-invalid', 'this ACP agent does not support image input')
+    }
+    try {
+      if (typeof attachments.admitPromptContent === 'function') {
+        return await attachments.admitPromptContent(admissionParts)
+      }
+      const out = []
+      const toSave = []
+      const savePositions = []
+      for (const part of admissionParts) {
+        if (part.type === 'text') {
+          out.push({ type: 'text', text: part.text })
+        } else if ('attachment' in part) {
+          out.push({ type: 'image', attachment: part.attachment })
+        } else {
+          const decoded = decodeBase64Payload(part.data)
+          if (decoded === undefined) throw codedError('session/attachment-invalid', 'Image upload is not valid base64.')
+          savePositions.push(out.length)
+          out.push(null)
+          toSave.push({ data: decoded, mediaType: part.mediaType, ...(part.name === undefined ? {} : { name: part.name }) })
+        }
+      }
+      if (toSave.length > 0) {
+        const refs = await attachments.saveImages(toSave)
+        for (let i = 0; i < savePositions.length; i += 1) {
+          out[savePositions[i]] = { type: 'image', attachment: refs[i] }
+        }
+      }
+      return out
+    } catch (error) {
+      throw codedError('session/attachment-invalid', String(error?.message ?? error))
+    }
   }
 
   /** Polled state of one ACP session. */
@@ -844,6 +1128,8 @@ export class AcpManager {
         ?? mapping.currentModeId
         ?? modes?.currentModeId
         ?? null
+    const capabilities = this.#effectiveCapabilities(mapping)
+    const imageLimits = this.imageLimits()
     return {
       attached: true,
       sessionId,
@@ -854,6 +1140,8 @@ export class AcpManager {
       status: record?.status ?? 'idle',
       running: record?.running === true,
       lastTurn: record?.lastTurn ?? null,
+      capabilities,
+      imageLimits,
       configOptions,
       modelLabel: record?.currentModelLabel ?? mapping.modelLabel ?? null,
       modes,
@@ -891,10 +1179,10 @@ export class AcpManager {
    * connection is prepared inside the turn so the UI sees the user message and
    * the running state before a cold reconnect finishes.
    * @param {string} sessionId
-   * @param {string} text
+   * @param {string | { text?: string, images?: { receiptId?: string, attachment?: any, encodedBytes?: number }[], content?: any[] }} input
    * @param {{ requestId?: string }} [meta]
    */
-  async prompt(sessionId, text, meta = {}) {
+  async prompt(sessionId, input, meta = {}) {
     await this.syncMappings()
     const mapping = this.#mappings.get(sessionId)
     if (mapping === undefined) throw new Error('the session does not use an ACP agent')
@@ -902,8 +1190,7 @@ export class AcpManager {
     if (await this.hasPromptRequest(sessionId, meta.requestId)) {
       return { accepted: true, deduplicated: true, sessionId }
     }
-    const content = String(text ?? '').trim()
-    if (content === '') throw new Error('prompt is empty')
+    const { parts: admittedParts, consumedReceipts, hasImages } = this.#resolvePromptInput(sessionId, mapping, input)
     const record = this.#recordFor(mapping)
     if (record.running) throw new Error('a prompt is already running in this session')
 
@@ -936,7 +1223,7 @@ export class AcpManager {
       step: 0,
       stepOpen: false,
       segmentOpen: false,
-      text: [],
+      blocks: [],
       reasoning: [],
       live: undefined,
       tools: new Set(),
@@ -950,7 +1237,7 @@ export class AcpManager {
       const userEvent = session.append('user/message', {
         id: `msg-${randomUUID()}`,
         role: 'user',
-        content: [{ type: 'text', text: content }],
+        content: admittedParts,
         source: {
           kind: 'user',
           ...(typeof meta.requestId === 'string' && meta.requestId !== '' ? { rpcId: meta.requestId } : {}),
@@ -960,6 +1247,13 @@ export class AcpManager {
       if (typeof meta.requestId === 'string' && meta.requestId !== '') {
         record.seenRequestIds ??= new Set()
         record.seenRequestIds.add(meta.requestId)
+      }
+      if (consumedReceipts.length > 0) {
+        const bucket = this.#stagedImages.get(sessionId)
+        if (bucket !== undefined) {
+          for (const receiptId of consumedReceipts) bucket.delete(receiptId)
+          if (bucket.size === 0) this.#stagedImages.delete(sessionId)
+        }
       }
     } catch (error) {
       if (turnStarted) {
@@ -985,7 +1279,7 @@ export class AcpManager {
     // during the connect still leaves the user message on disk.
     await this.#ctx.sessions.flush(session).catch(() => {})
 
-    void this.#runPrompt(record, content, pending).catch(error => {
+    void this.#runPrompt(record, admittedParts, pending, { hasImages }).catch(error => {
       this.#logger.error(`acp-client: prompt failed for ${sessionId}: ${error?.message ?? error}`)
     })
     return { accepted: true }
@@ -1107,7 +1401,11 @@ export class AcpManager {
   async testAgent(backendId) {
     const agentCfg = this.#agents.find(agent => agent.id === backendId)
     if (agentCfg === undefined) throw new Error(`unknown ACP agent "${backendId}"`)
-    return this.testAgentDraft(agentCfg)
+    const result = await this.testAgentDraft(agentCfg)
+    const promptCaps = normalizePromptCapabilities(result.capabilities?.promptCapabilities)
+      ?? { image: result.capabilities?.promptCapabilities?.image === true }
+    this.#recordBackendCapabilities(backendId, promptCaps)
+    return result
   }
 
   /** Test one unsaved draft row from the settings editor. */
@@ -1154,10 +1452,209 @@ export class AcpManager {
       await entry.handle?.close().catch(() => {})
     }
     this.#hostSessions.clear()
+    this.#stagedImages.clear()
     await this.#saveChain.catch(() => {})
   }
 
   // ---------------------------------------------------------------- internals
+
+  /** Durable attachment storage service on the host context, when composed. */
+  #attachmentsService() {
+    try {
+      const svc = typeof this.#ctx.get === 'function'
+        ? this.#ctx.get('attachments')
+        : this.#ctx.attachments
+      return svc !== undefined && typeof svc.saveImages === 'function' && typeof svc.readImage === 'function'
+        ? svc
+        : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * Effective prompt capabilities exposed to the composer for one mapping.
+   * Returns `{ image: true | false | null }`:
+   *   - `false` when the host has no attachment service OR the agent initialized without `promptCapabilities.image`
+   *   - `true` when the agent advertised `promptCapabilities.image: true`
+   *   - `null` for legacy cold sessions whose backend has never initialized since upgrade
+   */
+  #effectiveCapabilities(mapping) {
+    if (this.#attachmentsService() === undefined) return { image: false }
+    const runtime = this.#runtimes.get(mapping.backendId)
+    const live = runtime?.connection?.initialized === true
+      ? promptCapabilitiesOf(runtime.connection)
+      : undefined
+    if (live !== undefined) return { image: live.image === true }
+    const record = this.#records.get(mapping.dshSessionId)
+    const cached = record?.promptCapabilities
+      ?? mapping.promptCapabilities
+      ?? this.#backendCapabilities.get(mapping.backendId)
+    if (cached !== undefined) return { image: cached.image === true }
+    return { image: null }
+  }
+
+  /** Cache an initialized backend's `promptCapabilities` in memory and on disk. */
+  #recordBackendCapabilities(backendId, promptCapabilities) {
+    if (promptCapabilities === undefined) return
+    const prevBackend = this.#backendCapabilities.get(backendId)
+    let changed = prevBackend?.image !== promptCapabilities.image
+    this.#backendCapabilities.set(backendId, promptCapabilities)
+    for (const [id, mapping] of this.#mappings) {
+      if (mapping.backendId !== backendId) continue
+      if (mapping.promptCapabilities?.image !== promptCapabilities.image) {
+        mapping.promptCapabilities = promptCapabilities
+        mapping.updatedAt = Date.now()
+        this.#dirtyMappings.add(id)
+        changed = true
+      }
+      const record = this.#records.get(id)
+      if (record !== undefined) record.promptCapabilities = promptCapabilities
+    }
+    if (changed) void this.#saveMappings().catch(() => {})
+  }
+
+  /** Normalize `prompt()` input into durable ordered user-message parts and consumed staging receipts. */
+  #resolvePromptInput(sessionId, mapping, input) {
+    const consumedReceipts = []
+    const parts = []
+    let imageCount = 0
+    let imageBytes = 0
+
+    if (typeof input === 'string' || input === undefined || input === null) {
+      const text = String(input ?? '').trim()
+      if (text === '') throw new Error('prompt is empty')
+      return { parts: [{ type: 'text', text }], consumedReceipts, hasImages: false }
+    }
+
+    if (Array.isArray(input.content)) {
+      for (const part of input.content) {
+        if (part === null || typeof part !== 'object') continue
+        if (part.type === 'text') {
+          const text = String(part.text ?? '').trim()
+          if (text !== '') parts.push({ type: 'text', text })
+        } else if (part.type === 'image' && part.attachment !== undefined && part.attachment !== null) {
+          parts.push({ type: 'image', attachment: part.attachment })
+          imageCount += 1
+          imageBytes += Number(part.attachment.bytes ?? 0) || 0
+        }
+      }
+    } else {
+      const text = String(input.text ?? '').trim()
+      if (text !== '') parts.push({ type: 'text', text })
+      const images = Array.isArray(input.images) ? input.images : []
+      if (images.length > 0) {
+        const bucket = this.#stagedImages.get(sessionId)
+        const seenReceipts = new Set()
+        for (const entry of images) {
+          if (entry === null || typeof entry !== 'object') continue
+          if (typeof entry.receiptId === 'string' && entry.receiptId !== '') {
+            if (seenReceipts.has(entry.receiptId)) continue
+            seenReceipts.add(entry.receiptId)
+            const staged = bucket?.get(entry.receiptId)
+            if (staged === undefined) {
+              throw codedError(
+                'session/attachment-invalid',
+                'An attached image is no longer staged for this session. Please re-attach it.',
+              )
+            }
+            consumedReceipts.push(entry.receiptId)
+            parts.push({ type: 'image', attachment: staged.attachment })
+            imageCount += 1
+            imageBytes += staged.encodedBytes
+          } else if (entry.attachment !== undefined && entry.attachment !== null && typeof entry.attachment === 'object') {
+            parts.push({ type: 'image', attachment: entry.attachment })
+            imageCount += 1
+            imageBytes += Number(entry.encodedBytes ?? entry.attachment.bytes ?? 0) || 0
+          }
+        }
+      }
+    }
+
+    if (parts.length === 0) throw new Error('prompt is empty')
+    const hasImages = imageCount > 0
+    if (hasImages) {
+      const attachments = this.#attachmentsService()
+      if (attachments === undefined) {
+        throw codedError('session/attachment-invalid', 'image attachments are not available on this host')
+      }
+      const caps = this.#effectiveCapabilities(mapping)
+      if (caps.image === false) {
+        throw codedError('session/attachment-invalid', 'this ACP agent does not support image input')
+      }
+      const limits = attachments.imageLimits
+      if (limits !== undefined) {
+        if (imageCount > limits.maxImagesPerMessage) {
+          throw codedError('session/attachment-invalid', `At most ${limits.maxImagesPerMessage} images can be sent in one message.`)
+        }
+        if (imageBytes > limits.maxMessageImageBytes) {
+          throw codedError('session/attachment-invalid', 'Images in this message exceed the total size limit.')
+        }
+      }
+    }
+    return { parts, consumedReceipts, hasImages }
+  }
+
+  /** Save one incoming ACP `ImageContent` block into `ctx.attachments`, returning undefined on fallback. */
+  async #saveIncomingImage(content, record) {
+    const attachments = this.#attachmentsService()
+    if (attachments === undefined) return undefined
+    if (content === null || typeof content !== 'object' || content.type !== 'image') return undefined
+    const mediaType = normalizeImageMediaType(content.mimeType)
+    const limits = attachments.imageLimits
+    if (limits !== undefined && Array.isArray(limits.mediaTypes) && !limits.mediaTypes.includes(mediaType)) {
+      this.#note(record, `skipped incoming image with unsupported mediaType: ${String(content.mimeType ?? '')}`)
+      return undefined
+    }
+    const bytes = decodeBase64Payload(content.data)
+    if (bytes === undefined) {
+      this.#note(record, 'skipped incoming image with invalid base64 payload')
+      return undefined
+    }
+    try {
+      const refs = await attachments.saveImages([{ data: bytes, mediaType }])
+      return refs?.[0]
+    } catch (error) {
+      this.#logger.warn(`acp-client: failed to store incoming image: ${error?.message ?? error}`)
+      this.#note(record, `failed to store incoming image: ${error?.message ?? error}`)
+      return undefined
+    }
+  }
+
+  /** Convert admitted DSH prompt parts into wire ACP `ContentBlock`s. */
+  async #toAcpPromptBlocks(admittedParts) {
+    const attachments = this.#attachmentsService()
+    const blocks = []
+    for (const part of admittedParts) {
+      if (part.type === 'text') {
+        blocks.push({ type: 'text', text: part.text })
+        continue
+      }
+      if (part.type === 'image' && part.attachment !== undefined) {
+        if (attachments === undefined) {
+          throw new AcpError('image attachments are not available on this host')
+        }
+        let encoded
+        if (typeof attachments.readImageRequest === 'function') {
+          try {
+            encoded = await attachments.readImageRequest(part.attachment, ACP_PROMPT_IMAGE_TARGET)
+          } catch (error) {
+            if (error?.code !== 'ATTACHMENT_PROJECTION_UNSUPPORTED') throw error
+          }
+        }
+        if (encoded === undefined) {
+          const stored = await attachments.readImage(part.attachment)
+          encoded = { data: stored.data, mediaType: stored.ref.mediaType }
+        }
+        blocks.push({
+          type: 'image',
+          data: Buffer.from(encoded.data).toString('base64'),
+          mimeType: encoded.mediaType,
+        })
+      }
+    }
+    return blocks
+  }
 
   #recordFor(mapping) {
     let record = this.#records.get(mapping.dshSessionId)
@@ -1179,6 +1676,7 @@ export class AcpManager {
       modesExplicit: typeof mapping.modesExplicit === 'boolean' ? mapping.modesExplicit : undefined,
       currentModeId: mapping.currentModeId ?? modes?.currentModeId,
       currentModelLabel: mapping.modelLabel ?? null,
+      promptCapabilities: mapping.promptCapabilities ?? this.#backendCapabilities.get(mapping.backendId),
       selections: normalizeSelections(mapping.selections) ?? selectionsFromConfigOptions(configOptions),
       connecting: undefined,
       restoring: false,
@@ -1187,6 +1685,8 @@ export class AcpManager {
       permissions: new Map(),
       nativeApprovals: new Set(),
       closingTurn: false,
+      updateChain: Promise.resolve(),
+      updatePending: 0,
       toolCalls: new Map(),
       openTools: new Set(),
       backgroundTasks: new Map(),
@@ -1255,31 +1755,52 @@ export class AcpManager {
           stat: { mtimeMs: -1, size: -1 },
           sessions: new Map(),
           detached: new Map(),
+          backendCapabilities: new Map(),
         }
       }
       this.#logger.warn(`acp-client: failed to stat ${this.#sessionsPath}: ${error?.message ?? error}`)
-      return { exists: true, corrupt: true, stat: { mtimeMs: -1, size: -1 }, sessions: new Map(), detached: new Map() }
+      return {
+        exists: true,
+        corrupt: true,
+        stat: { mtimeMs: -1, size: -1 },
+        sessions: new Map(),
+        detached: new Map(),
+        backendCapabilities: new Map(),
+      }
     }
     try {
       const raw = await readFile(this.#sessionsPath, 'utf8')
-      const { sessions, detached } = parseSessionsStore(raw)
+      const { sessions, detached, backendCapabilities } = parseSessionsStore(raw)
       return {
         exists: true,
         corrupt: false,
         stat: { mtimeMs: info.mtimeMs, size: info.size },
         sessions,
         detached,
+        backendCapabilities,
       }
     } catch (error) {
       this.#logger.warn(`acp-client: failed to read ${this.#sessionsPath}: ${error?.message ?? error}`)
       if (backupCorrupt) {
         await copyFile(this.#sessionsPath, `${this.#sessionsPath}.corrupt-${Date.now()}`).catch(() => {})
       }
-      return { exists: true, corrupt: true, stat: { mtimeMs: info.mtimeMs, size: info.size }, sessions: new Map(), detached: new Map() }
+      return {
+        exists: true,
+        corrupt: true,
+        stat: { mtimeMs: info.mtimeMs, size: info.size },
+        sessions: new Map(),
+        detached: new Map(),
+        backendCapabilities: new Map(),
+      }
     }
   }
 
-  #mergeDiskState(diskSessions, diskDetached) {
+  #mergeDiskState(diskSessions, diskDetached, diskBackendCapabilities = new Map()) {
+    for (const [backendId, caps] of diskBackendCapabilities) {
+      if (!this.#backendCapabilities.has(backendId)) {
+        this.#backendCapabilities.set(backendId, caps)
+      }
+    }
     const cutoff = Date.now() - DETACHED_TOMBSTONE_TTL_MS
     for (const [id, at] of this.#detachedIds) {
       if (at < cutoff) this.#detachedIds.delete(id)
@@ -1330,6 +1851,9 @@ export class AcpManager {
           record.currentModeId = diskEntry.currentModeId ?? record.modes?.currentModeId
           record.currentModelLabel = diskEntry.modelLabel ?? null
           record.selections = diskEntry.selections ?? selectionsFromConfigOptions(diskEntry.configOptions)
+          if (diskEntry.promptCapabilities !== undefined) {
+            record.promptCapabilities = diskEntry.promptCapabilities
+          }
         }
       }
     }
@@ -1346,7 +1870,7 @@ export class AcpManager {
         }
         const disk = await this.#readDiskSessions({ backupCorrupt: true })
         if (!disk.corrupt) {
-          this.#mergeDiskState(disk.sessions, disk.detached)
+          this.#mergeDiskState(disk.sessions, disk.detached, disk.backendCapabilities)
         }
         const sessions = {}
         for (const [id, mapping] of this.#mappings) {
@@ -1360,7 +1884,15 @@ export class AcpManager {
         for (const [id, at] of this.#detachedIds) {
           if (at >= cutoff && !this.#mappings.has(id)) detached[id] = at
         }
-        const payload = Object.keys(detached).length > 0 ? { sessions, detached } : { sessions }
+        const backendCapabilities = {}
+        for (const [backendId, caps] of this.#backendCapabilities) {
+          backendCapabilities[backendId] = { ...caps }
+        }
+        const payload = {
+          sessions,
+          ...(Object.keys(detached).length > 0 ? { detached } : {}),
+          ...(Object.keys(backendCapabilities).length > 0 ? { backendCapabilities } : {}),
+        }
         await writeJson(this.#sessionsPath, payload)
         const info = await stat(this.#sessionsPath).catch(() => undefined)
         if (info !== undefined) {
@@ -1474,6 +2006,7 @@ export class AcpManager {
       runtime.ready = (async () => {
         await connection.start()
         await connection.initialize(CLIENT_CAPABILITIES)
+        this.#recordBackendCapabilities(agentCfg.id, promptCapabilitiesOf(connection))
       })()
       try {
         await runtime.ready
@@ -1730,33 +2263,56 @@ export class AcpManager {
   #onUpdate(runtime, params) {
     const record = this.#recordByAcpSession(params?.sessionId)
     if (record === undefined) return
-    // Closing waits for native approvals to settle; late updates would append
-    // into a step that is already closed.
+    // Closing waits for queued async updates and native approvals to settle;
+    // late arrivals after turn close begins would append into a closed step.
     if (record.closingTurn === true) return
     const update = params.update
     if (update === null || typeof update !== 'object') return
+    const kind = update.sessionUpdate
+    const terminalToolWithImages = (kind === 'tool_call' || kind === 'tool_call_update')
+      && (update.status === 'completed' || update.status === 'failed')
+      && record.toolCalls.get(String(update.toolCallId ?? ''))?.hasRawImages === true
+    const needsAsync = (record.updatePending ?? 0) > 0 || updateHasImage(update) || terminalToolWithImages
+    if (!needsAsync) {
+      this.#processUpdateSync(record, update)
+      return
+    }
+    const pending = record.pendingTurn
+    record.updatePending = (record.updatePending ?? 0) + 1
+    const task = (record.updateChain ?? Promise.resolve()).then(async () => {
+      try {
+        if (pending !== undefined && record.pendingTurn !== pending) return
+        await this.#processUpdateAsync(record, update)
+      } catch (error) {
+        this.#logger.warn(`acp-client: update "${kind}" failed: ${error?.message ?? error}`)
+      } finally {
+        record.updatePending = Math.max(0, (record.updatePending ?? 1) - 1)
+      }
+    })
+    record.updateChain = task.catch(() => {})
+  }
+
+  #trackBackgroundTask(record, update) {
+    const kind = update.sessionUpdate
+    if (kind !== 'tool_call' && kind !== 'tool_call_update') return
+    const callId = String(update.toolCallId ?? '')
+    if (callId === '') return
+    const terminal = update.status === 'completed' || update.status === 'failed'
+    const task = terminal ? undefined : backgroundTaskOf(update)
+    if (task !== undefined) record.backgroundTasks.set(callId, { callId, ...task })
+    else if (terminal) record.backgroundTasks.delete(callId)
+  }
+
+  #processUpdateSync(record, update) {
     record.lastUpdateAt = Date.now()
     record.backgroundTasks ??= new Map()
     const kind = update.sessionUpdate
-    // During session/load replay, suppress historical transcript updates
-    // (DSH already holds the local log) while keeping session-level state.
     if (record.replaying === true) {
       if (kind === 'available_commands_update') record.commands = normalizeCommands(update.availableCommands)
       else if (kind === 'usage_update') record.usage = { used: update.used ?? null, size: update.size ?? null, cost: update.cost ?? null }
       return
     }
-    // ACP v1 has no background-task event. The agent advertises one through
-    // the tool call's content; keep that hint for the composer and for the
-    // local close message, without changing turn semantics here.
-    if (kind === 'tool_call' || kind === 'tool_call_update') {
-      const callId = String(update.toolCallId ?? '')
-      if (callId !== '') {
-        const terminal = update.status === 'completed' || update.status === 'failed'
-        const task = terminal ? undefined : backgroundTaskOf(update)
-        if (task !== undefined) record.backgroundTasks.set(callId, { callId, ...task })
-        else if (terminal) record.backgroundTasks.delete(callId)
-      }
-    }
+    this.#trackBackgroundTask(record, update)
     try {
       switch (kind) {
         case 'agent_message_chunk': {
@@ -1768,55 +2324,102 @@ export class AcpManager {
           if (update.content?.type === 'text') this.#appendReasoning(record, String(update.content.text ?? ''))
           break
         case 'tool_call':
-          this.#onToolCall(record, update)
+          this.#onToolCallSync(record, update)
           break
         case 'tool_call_update':
-          this.#onToolCallUpdate(record, update)
-          break
-        case 'plan':
-          record.plan = normalizePlanEntries(update.entries)
-          break
-        case 'available_commands_update':
-          record.commands = normalizeCommands(update.availableCommands)
-          break
-        case 'config_option_update':
-          // While reconnecting, an agent may announce its process defaults
-          // before the saved selections are applied; those must not stick.
-          if (record.restoring === true) break
-          record.configOptions = normalizeConfigOptions(update.configOptions)
-          this.#writeModelSelection(record)
-          this.#syncModeFromConfig(record)
-          record.selections = selectionsFromConfigOptions(record.configOptions) ?? record.selections
-          this.#updateMappingPreferences(record, { allowEmptyConfig: true })
-          void this.#saveMappings().catch(() => {})
-          break
-        case 'usage_update':
-          record.usage = { used: update.used ?? null, size: update.size ?? null, cost: update.cost ?? null }
-          break
-        case 'current_mode_update': {
-          if (record.restoring === true) break
-          const modeId = typeof update.currentModeId === 'string' ? update.currentModeId : ''
-          if (modeId !== '') {
-            record.currentModeId = modeId
-            if (record.modes !== null && record.modes !== undefined) record.modes.currentModeId = modeId
-            this.#syncModeOption(record, modeId)
-            const modeOption = this.#modeOption(record)
-            if (modeOption !== undefined) {
-              record.selections = { ...(record.selections ?? {}), [modeOption.id]: { value: modeId } }
-            }
-            this.#updateMappingPreferences(record)
-            void this.#saveMappings().catch(() => {})
-          }
-          break
-        }
-        case 'session_info_update':
-          if (typeof update.title === 'string' && update.title !== '') this.#setTitle(record, update.title)
+          this.#onToolCallUpdateSync(record, update)
           break
         default:
-          this.#logger.debug?.(`acp-client: unhandled update ${kind}`)
+          this.#processControlUpdate(record, update)
       }
     } catch (error) {
       this.#logger.warn(`acp-client: update "${kind}" failed: ${error?.message ?? error}`)
+    }
+  }
+
+  async #processUpdateAsync(record, update) {
+    record.lastUpdateAt = Date.now()
+    record.backgroundTasks ??= new Map()
+    const kind = update.sessionUpdate
+    if (record.replaying === true) {
+      if (kind === 'available_commands_update') record.commands = normalizeCommands(update.availableCommands)
+      else if (kind === 'usage_update') record.usage = { used: update.used ?? null, size: update.size ?? null, cost: update.cost ?? null }
+      return
+    }
+    this.#trackBackgroundTask(record, update)
+    switch (kind) {
+      case 'agent_message_chunk': {
+        if (update.content !== null && typeof update.content === 'object' && update.content.type === 'image') {
+          const ref = await this.#saveIncomingImage(update.content, record)
+          if (ref !== undefined) this.#appendImage(record, ref)
+          else {
+            const fallback = chunkTextOf(update.content)
+            if (fallback !== '') this.#appendText(record, fallback)
+          }
+          return
+        }
+        const text = chunkTextOf(update.content)
+        if (text !== '') this.#appendText(record, text)
+        return
+      }
+      case 'agent_thought_chunk':
+        if (update.content?.type === 'text') this.#appendReasoning(record, String(update.content.text ?? ''))
+        return
+      case 'tool_call':
+        await this.#onToolCallAsync(record, update)
+        return
+      case 'tool_call_update':
+        await this.#onToolCallUpdateAsync(record, update)
+        return
+      default:
+        this.#processControlUpdate(record, update)
+    }
+  }
+
+  #processControlUpdate(record, update) {
+    const kind = update.sessionUpdate
+    switch (kind) {
+      case 'plan':
+        record.plan = normalizePlanEntries(update.entries)
+        break
+      case 'available_commands_update':
+        record.commands = normalizeCommands(update.availableCommands)
+        break
+      case 'config_option_update':
+        // While reconnecting, an agent may announce its process defaults
+        // before the saved selections are applied; those must not stick.
+        if (record.restoring === true) break
+        record.configOptions = normalizeConfigOptions(update.configOptions)
+        this.#writeModelSelection(record)
+        this.#syncModeFromConfig(record)
+        record.selections = selectionsFromConfigOptions(record.configOptions) ?? record.selections
+        this.#updateMappingPreferences(record, { allowEmptyConfig: true })
+        void this.#saveMappings().catch(() => {})
+        break
+      case 'usage_update':
+        record.usage = { used: update.used ?? null, size: update.size ?? null, cost: update.cost ?? null }
+        break
+      case 'current_mode_update': {
+        if (record.restoring === true) break
+        const modeId = typeof update.currentModeId === 'string' ? update.currentModeId : ''
+        if (modeId !== '') {
+          record.currentModeId = modeId
+          if (record.modes !== null && record.modes !== undefined) record.modes.currentModeId = modeId
+          this.#syncModeOption(record, modeId)
+          const modeOption = this.#modeOption(record)
+          if (modeOption !== undefined) {
+            record.selections = { ...(record.selections ?? {}), [modeOption.id]: { value: modeId } }
+          }
+          this.#updateMappingPreferences(record)
+          void this.#saveMappings().catch(() => {})
+        }
+        break
+      }
+      case 'session_info_update':
+        if (typeof update.title === 'string' && update.title !== '') this.#setTitle(record, update.title)
+        break
+      default:
+        this.#logger.debug?.(`acp-client: unhandled update ${kind}`)
     }
   }
 
@@ -1858,7 +2461,7 @@ export class AcpManager {
       const text = task === undefined
         ? 'The ACP turn ended before this tool reported a result. Its outcome is unknown.'
         : `The ACP agent still had this tool running as a background task${suffix} when the turn ended. Its result is unavailable.`
-      this.#settleTool(record, {
+      this.#settleToolSync(record, {
         toolCallId: callId,
         status: 'failed',
         synthetic: true,
@@ -1883,8 +2486,21 @@ export class AcpManager {
     }
     this.#ensureStep(record)
     this.#startLive(record, pending)
-    pending.text.push({ time: Date.now(), text })
+    const last = pending.blocks.at(-1)
+    const chunk = { time: Date.now(), text }
+    if (last?.type === 'text') last.chunks.push(chunk)
+    else pending.blocks.push({ type: 'text', chunks: [chunk] })
     this.#emitLiveChunk(record, pending, 'text-delta', text, LIVE_TEXT_BLOCK)
+  }
+
+  #appendImage(record, attachment) {
+    const pending = this.#pendingTurn(record)
+    if (pending.segmentCommitted === true) {
+      if ((record.openTools?.size ?? 0) === 0) this.#closeStep(record)
+      pending.segmentCommitted = false
+    }
+    this.#ensureStep(record)
+    pending.blocks.push({ type: 'image', attachment })
   }
 
   #appendReasoning(record, text) {
@@ -1967,39 +2583,35 @@ export class AcpManager {
     const session = this.#ctx.sessions.get(record.dshSessionId)
     const pending = record.pendingTurn
     if (session === undefined || pending === undefined) return
-    if (pending.text.length === 0 && pending.reasoning.length === 0 && toolCalls.length === 0) return
+    if (pending.blocks.length === 0 && pending.reasoning.length === 0 && toolCalls.length === 0) return
     this.#ensureStep(record)
     const content = []
-    const normalizedReasoning = pending.reasoning.length > 0
-      ? normalizeMarkdownFileLinksWithEdits(pending.reasoning.map(chunk => chunk.text).join(''))
-      : undefined
-    const normalizedText = pending.text.length > 0
-      ? normalizeMarkdownFileLinksWithEdits(pending.text.map(chunk => chunk.text).join(''))
-      : undefined
-    if (normalizedReasoning !== undefined) {
-      content.push({ type: 'reasoning', text: normalizedReasoning.text })
-    }
-    if (normalizedText !== undefined) {
-      content.push({ type: 'text', text: normalizedText.text })
-    }
-    for (const call of toolCalls) {
-      content.push({ type: 'tool-call', id: call.callId, name: call.name ?? TOOL_NAME, arguments: call.arguments })
-    }
     const stream = []
-    let streamIndex = 0
-    if (normalizedReasoning !== undefined) {
+    if (pending.reasoning.length > 0) {
+      const normalizedReasoning = normalizeMarkdownFileLinksWithEdits(pending.reasoning.map(chunk => chunk.text).join(''))
+      const blockIndex = content.length
+      content.push({ type: 'reasoning', text: normalizedReasoning.text })
       const chunks = applyEditsToChunks(pending.reasoning, normalizedReasoning.edits)
-      stream.push(streamRecord('reasoning-chunks', chunks, streamIndex++))
+      stream.push(streamRecord('reasoning-chunks', chunks, blockIndex))
     }
-    if (normalizedText !== undefined) {
-      const chunks = applyEditsToChunks(pending.text, normalizedText.edits)
-      stream.push(streamRecord('text-chunks', chunks, streamIndex++))
+    for (const block of pending.blocks) {
+      if (block.type === 'text') {
+        const normalizedText = normalizeMarkdownFileLinksWithEdits(block.chunks.map(chunk => chunk.text).join(''))
+        const blockIndex = content.length
+        content.push({ type: 'text', text: normalizedText.text })
+        const chunks = applyEditsToChunks(block.chunks, normalizedText.edits)
+        stream.push(streamRecord('text-chunks', chunks, blockIndex))
+      } else if (block.type === 'image') {
+        content.push({ type: 'image', attachment: block.attachment })
+      }
     }
     for (const call of toolCalls) {
+      const blockIndex = content.length
+      content.push({ type: 'tool-call', id: call.callId, name: call.name ?? TOOL_NAME, arguments: call.arguments })
       stream.push({
         type: 'tool-call-chunks',
         time0: Date.now(),
-        index: streamIndex++,
+        index: blockIndex,
         dt: [],
         id: call.callId,
         name: call.name ?? TOOL_NAME,
@@ -2023,15 +2635,15 @@ export class AcpManager {
       stream,
     }, { surfaceOp: 'append' }).seq
     this.#endLive(record, pending, { kind: 'committed', eventType: 'assistant/message', seq })
-    pending.text = []
+    pending.blocks = []
     pending.reasoning = []
     pending.segmentCommitted = true
   }
 
-  #onToolCall(record, update) {
+  #registerToolCall(record, update) {
     const pending = this.#pendingTurn(record)
     const session = this.#ctx.sessions.get(record.dshSessionId)
-    if (session === undefined) return
+    if (session === undefined) return undefined
     const callId = String(update.toolCallId ?? `tool-${randomUUID()}`)
     // Shape the call for the native harness card family it belongs to. The
     // assistant advertisement and the tool/call event must agree on the name
@@ -2049,76 +2661,169 @@ export class AcpManager {
       name: presentation.name,
       arguments: raw,
     })
-    record.toolCalls.set(callId, {
+    const rawContent = Array.isArray(update.content) ? update.content : undefined
+    const tool = {
       callId,
       title: update.title ?? '',
       kind: update.kind ?? '',
       status: update.status ?? 'pending',
-      content: Array.isArray(update.content) ? update.content : [],
+      content: stripToolContentImageData(rawContent) ?? [],
+      ...(rawContent !== undefined && contentHasImage(rawContent) ? { rawContent, hasRawImages: true } : {}),
       ...(Array.isArray(update.locations) ? { locations: update.locations } : {}),
       ...(update.rawInput === undefined ? {} : { rawInput: update.rawInput }),
       ...(update.rawOutput === undefined ? {} : { rawOutput: update.rawOutput }),
       presentation,
-    })
+    }
+    record.toolCalls.set(callId, tool)
     record.openTools?.add(callId)
     this.#note(record, `tool_call ${callId}: ${update.title ?? ''} (${update.kind ?? 'other'}) ${update.status ?? 'pending'}`)
+    return tool
+  }
+
+  #applyToolUpdateFields(tool, update) {
+    if (update.title !== undefined) tool.title = update.title
+    if (update.kind !== undefined) tool.kind = update.kind
+    if (update.status !== undefined) tool.status = update.status
+    if (update.content !== undefined) {
+      tool.content = stripToolContentImageData(update.content) ?? []
+      if (contentHasImage(update.content)) {
+        tool.rawContent = update.content
+        tool.hasRawImages = true
+      } else {
+        delete tool.rawContent
+        tool.hasRawImages = false
+      }
+    }
+    if (update.locations !== undefined) tool.locations = update.locations
+    if (update.rawInput !== undefined) tool.rawInput = update.rawInput
+    if (update.rawOutput !== undefined) tool.rawOutput = update.rawOutput
+  }
+
+  #onToolCallSync(record, update) {
+    const tool = this.#registerToolCall(record, update)
+    if (tool === undefined) return
     if (update.status === 'completed' || update.status === 'failed') {
-      this.#settleTool(record, update, record.toolCalls.get(callId))
+      this.#settleToolSync(record, update, tool)
     }
   }
 
-  #onToolCallUpdate(record, update) {
+  async #onToolCallAsync(record, update) {
+    const tool = this.#registerToolCall(record, update)
+    if (tool === undefined) return
+    if (update.status === 'completed' || update.status === 'failed') {
+      await this.#settleToolAsync(record, update, tool)
+    }
+  }
+
+  #onToolCallUpdateSync(record, update) {
     const pending = record.pendingTurn
     if (pending === undefined) return
     const callId = String(update.toolCallId ?? '')
     if (callId === '') return
     const tool = record.toolCalls.get(callId)
     if (tool === undefined) {
-      // Materialize an unseen tool call before settling so the session log
-      // always contains the `tool-call` advertisement and `tool/call` event.
-      this.#onToolCall(record, { ...update, toolCallId: callId })
+      this.#onToolCallSync(record, { ...update, toolCallId: callId })
       return
     }
-    if (update.title !== undefined) tool.title = update.title
-    if (update.kind !== undefined) tool.kind = update.kind
-    if (update.status !== undefined) tool.status = update.status
-    if (update.content !== undefined) tool.content = update.content
-    if (update.locations !== undefined) tool.locations = update.locations
-    if (update.rawInput !== undefined) tool.rawInput = update.rawInput
-    if (update.rawOutput !== undefined) tool.rawOutput = update.rawOutput
+    this.#applyToolUpdateFields(tool, update)
     if (update.status !== 'completed' && update.status !== 'failed') return
     this.#note(record, `tool_call_update ${callId}: ${update.status}`)
-    this.#settleTool(record, update, tool)
+    this.#settleToolSync(record, update, tool)
   }
 
-  /** Append one durable tool result for a terminal ACP tool status. */
-  #settleTool(record, update, tool) {
+  async #onToolCallUpdateAsync(record, update) {
+    const pending = record.pendingTurn
+    if (pending === undefined) return
+    const callId = String(update.toolCallId ?? '')
+    if (callId === '') return
+    const tool = record.toolCalls.get(callId)
+    if (tool === undefined) {
+      await this.#onToolCallAsync(record, { ...update, toolCallId: callId })
+      return
+    }
+    this.#applyToolUpdateFields(tool, update)
+    if (update.status !== 'completed' && update.status !== 'failed') return
+    this.#note(record, `tool_call_update ${callId}: ${update.status}`)
+    await this.#settleToolAsync(record, update, tool)
+  }
+
+  /** Save inline images on one settling ACP tool content list. */
+  async #saveToolImages(content, record) {
+    const savedByBlock = new Map()
+    const savedImages = []
+    for (const entry of Array.isArray(content) ? content : []) {
+      if (entry === null || typeof entry !== 'object') continue
+      const inner = entry.type === 'content' || entry.content !== undefined ? entry.content : entry
+      if (inner === null || typeof inner !== 'object' || inner.type !== 'image') continue
+      const ref = await this.#saveIncomingImage(inner, record)
+      if (ref !== undefined) {
+        savedByBlock.set(inner, ref)
+        savedImages.push(ref)
+      }
+    }
+    return { savedByBlock, savedImages }
+  }
+
+  /** Append one durable tool result for a terminal ACP tool status (text-only / synthetic fast path). */
+  #settleToolSync(record, update, tool) {
+    this.#commitToolResult(record, update, tool, undefined, [])
+  }
+
+  /** Save any inline tool images and append the durable tool result. */
+  async #settleToolAsync(record, update, tool) {
     const pending = record.pendingTurn
     if (pending === undefined) return
     if (tool?.settled === true) return
-    if (tool !== undefined) tool.settled = true
+    const rawContent = Array.isArray(update.content) ? update.content : tool?.rawContent
+    const { savedByBlock, savedImages } = await this.#saveToolImages(rawContent, record)
+    if (record.pendingTurn !== pending) return
+    this.#commitToolResult(record, update, tool, savedByBlock, savedImages, rawContent)
+  }
+
+  #commitToolResult(record, update, tool, savedByBlock, savedImages, rawContentOverride) {
+    const pending = record.pendingTurn
+    if (pending === undefined) return
+    if (tool?.settled === true) return
+    if (tool !== undefined) {
+      tool.settled = true
+      delete tool.rawContent
+      tool.hasRawImages = false
+    }
     const session = this.#ctx.sessions.get(record.dshSessionId)
     if (session === undefined) return
     const callId = String(update.toolCallId ?? '')
     record.openTools?.delete(callId)
     record.backgroundTasks?.delete(callId)
-    const settled = { ...mergeToolCall(tool, update), toolCallId: callId }
+    const rawContent = rawContentOverride ?? (Array.isArray(update.content) ? update.content : tool?.content)
+    const rawSettled = {
+      ...mergeToolCall(tool, update),
+      toolCallId: callId,
+      ...(rawContent === undefined ? {} : { content: rawContent }),
+    }
+    const sanitizedContent = stripToolContentImageData(rawContent, savedByBlock)
+    if (tool !== undefined && sanitizedContent !== undefined) tool.content = sanitizedContent
+    const sanitizedSettled = {
+      ...rawSettled,
+      ...(sanitizedContent === undefined ? {} : { content: sanitizedContent }),
+    }
     // A closer invented at turn end keeps its explanatory text instead of a
     // native card's empty result.
-    const presented = update.synthetic === true ? null : presentToolResult(settled, { cwd: record.cwd, status: update.status })
+    const presented = update.synthetic === true
+      ? null
+      : presentToolResult(sanitizedSettled, { cwd: record.cwd, status: update.status, images: savedImages })
     session.append('tool/result', {
       turn: pending.turn,
       step: pending.step,
       message: {
         id: `msg-${randomUUID()}`,
         role: 'tool',
-        content: presented === null ? toolResultContent(settled) : presented.content,
+        content: presented === null ? toolResultContent(rawSettled, savedByBlock) : presented.content,
         source: { kind: 'tool', callId },
         toolCallId: callId,
         isError: update.status === 'failed',
       },
       ...(update.status === 'failed' ? { error: { name: 'AcpToolError', code: 'ACP_TOOL_FAILED' } } : {}),
-      meta: compactJson(presented === null ? toolMeta(settled) : presented.meta),
+      meta: compactJson(presented === null ? toolMeta(rawSettled, savedByBlock) : presented.meta),
     }, { surfaceOp: 'append' })
     this.#note(record, `tool_result ${callId}: ${update.status}`)
   }
@@ -2346,7 +3051,7 @@ export class AcpManager {
     }
   }
 
-  async #runPrompt(record, content, pending) {
+  async #runPrompt(record, admittedParts, pending, { hasImages = false } = {}) {
     const session = this.#ctx.sessions.get(record.dshSessionId)
     try {
       const runtime = await this.#ensureRuntimeForRecord(record)
@@ -2358,8 +3063,19 @@ export class AcpManager {
         await this.#finishTurn(record, 'cancelled', pending)
         return
       }
+      const promptCaps = promptCapabilitiesOf(runtime.connection)
+      if (promptCaps !== undefined) this.#recordBackendCapabilities(record.backendId, promptCaps)
+      if (hasImages && runtime.connection.agentCapabilities?.promptCapabilities?.image !== true) {
+        throw new AcpError('This ACP agent does not advertise image prompt support.')
+      }
+      const blocks = await this.#toAcpPromptBlocks(admittedParts)
+      if (record.pendingTurn !== pending) return
+      if (record.cancelRequested === true) {
+        await this.#finishTurn(record, 'cancelled', pending)
+        return
+      }
       record.promptSent = true
-      const response = await runtime.connection.prompt({ sessionId: record.acpSessionId, content })
+      const response = await runtime.connection.prompt({ sessionId: record.acpSessionId, blocks })
       await this.#finishTurn(record, record.cancelRequested ? 'cancelled' : response?.stopReason, pending)
     } catch (error) {
       await this.#finishTurnWithError(record, error, pending)
@@ -2392,6 +3108,7 @@ export class AcpManager {
     if (record.pendingTurn !== pending) return
     record.closingTurn = true
     try {
+      await (record.updateChain ?? Promise.resolve()).catch(() => {})
       const session = this.#ctx.sessions.get(record.dshSessionId)
       this.#clearCancelTimer(record)
       if (session === undefined || pending === undefined) {
@@ -2422,6 +3139,7 @@ export class AcpManager {
     if (record.pendingTurn !== pending) return
     record.closingTurn = true
     try {
+      await (record.updateChain ?? Promise.resolve()).catch(() => {})
       const session = this.#ctx.sessions.get(record.dshSessionId)
       const message = error instanceof AcpError ? error.message : String(error?.message ?? error)
       record.lastError = message

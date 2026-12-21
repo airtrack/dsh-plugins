@@ -7,7 +7,7 @@
  * Run: node test/tool-presentation-test.mjs
  */
 
-import { classifyToolCall, presentToolCall, presentToolResult } from '../lib/tool-presentation.js'
+import { classifyToolCall, presentToolCall, presentToolResult, stripToolContentImageData } from '../lib/tool-presentation.js'
 
 let failures = 0
 function check(label, condition, detail) {
@@ -396,6 +396,43 @@ console.log('PascalCase and multi-edit tool arguments (deliverables compatibilit
   check('PascalCase read result preserves StartLine offset',
     agyReadRes?.meta?.offset === 50 && agyReadRes?.meta?.lines?.[0]?.number === 50,
     JSON.stringify(agyReadRes?.meta))
+}
+
+console.log('read_image presentation & base64 stripping')
+{
+  const readImg = {
+    title: 'Read diagram.png',
+    kind: 'read',
+    rawInput: { Path: '/work/project/docs/diagram.png' },
+    content: [{
+      type: 'content',
+      content: { type: 'image', data: 'QUFBQUFB', mimeType: 'image/png' },
+    }],
+  }
+  const pres = presentToolCall(readImg)
+  check('image read classifies as read_image', pres.family === 'read_image' && pres.name === 'read_image', JSON.stringify(pres))
+  check('read_image arguments contain file_path', JSON.parse(pres.arguments).file_path === '/work/project/docs/diagram.png', pres.arguments)
+
+  const ref = { attachmentId: 'att-img-1', mediaType: 'image/png', bytes: 6, width: 100, height: 80 }
+  const savedByBlock = new Map([[readImg.content[0].content, ref]])
+  const stripped = stripToolContentImageData(readImg.content, savedByBlock)
+  check('stripToolContentImageData removes raw base64 and keeps attachmentId',
+    stripped?.[0]?.content?.data === undefined
+      && stripped?.[0]?.content?.mimeType === 'image/png'
+      && stripped?.[0]?.content?.attachmentId === 'att-img-1',
+    JSON.stringify(stripped))
+
+  const res = presentToolResult({ ...readImg, content: stripped, presentation: pres }, { cwd, images: [ref] })
+  check('read_image result emits IMAGE_ENVELOPE text and image block',
+    res?.content?.[0]?.type === 'text'
+      && /^<path>\/work\/project\/docs\/diagram\.png<\/path>\n<type>image<\/type>\n<content>\n[\s\S]*\n<\/content>$/u.test(res.content[0].text)
+      && res?.content?.[1]?.type === 'image'
+      && res?.content?.[1]?.attachment?.attachmentId === 'att-img-1',
+    JSON.stringify(res?.content))
+  check('read_image meta sets path and omits raw base64',
+    res?.meta?.path === '/work/project/docs/diagram.png'
+      && !JSON.stringify(res?.meta).includes('QUFBQUFB'),
+    JSON.stringify(res?.meta))
 }
 
 console.log(failures === 0 ? 'TOOL PRESENTATION OK' : `TOOL PRESENTATION FAILURES: ${failures}`)

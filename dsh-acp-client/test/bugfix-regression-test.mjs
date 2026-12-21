@@ -1016,7 +1016,7 @@ try {
     try {
       await hostController.prompt({ sessionId: 'sess-from-peer-guard', content: [] })
     } catch (error) {
-      promptIntercepted = error.message.includes('text prompts only')
+      promptIntercepted = error.code === 'session/attachment-invalid'
     }
     check('wrapped sessionController.prompt syncs peer mapping independently of HTTP routes',
       promptIntercepted)

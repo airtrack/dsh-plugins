@@ -68,6 +68,35 @@ async function writeWebResponse(response, res) {
   })
 }
 
+/** Read one binary body up to `maxBytes` without buffering an unbounded payload. */
+async function readBinaryBody(request, maxBytes) {
+  if (request.body === null) return new Uint8Array(0)
+  const reader = request.body.getReader()
+  const chunks = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw guardError('session/attachment-invalid', 'image exceeds the maximum allowed size')
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
+}
+
 /** Read one JSON body with a bounded size. */
 async function readJsonBody(request, limit = 1_000_000) {
   const text = await request.text()
@@ -162,8 +191,15 @@ function installSessionGuards(scope, manager, ready = Promise.resolve()) {
     if (await manager.hasPromptRequest(request.sessionId, request.requestId)) {
       return { accepted: true }
     }
+    const hasNonText = Array.isArray(request.content)
+      && request.content.some(block => block !== null && typeof block === 'object' && block.type !== 'text')
+    if (hasNonText) {
+      const admitted = await manager.admitNativePromptContent(request.sessionId, request.content)
+      await manager.prompt(request.sessionId, { content: admitted }, { requestId: request.requestId })
+      return { accepted: true }
+    }
     const text = promptText(request.content)
-    if (text === '') throw guardError('session/attachment-invalid', 'this ACP agent accepts text prompts only')
+    if (text === '') throw guardError('session/attachment-invalid', 'prompt is empty')
     await manager.prompt(request.sessionId, text, { requestId: request.requestId })
     return { accepted: true }
   }
@@ -226,8 +262,31 @@ export function apply(ctx, config = {}) {
         const url = new URL(webRequest.url)
         const route = url.pathname
         const method = webRequest.method
-        const body = method === 'POST' || method === 'PUT' ? await readJsonBody(webRequest) : {}
         let result
+        if (method === 'POST' && route === '/images') {
+          result = await endpoint(async () => {
+            const contentType = webRequest.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
+            if (contentType !== 'application/octet-stream') {
+              throw guardError('session/attachment-invalid', 'content type must be application/octet-stream')
+            }
+            const sessionId = String(url.searchParams.get('sessionId') ?? '')
+            const mediaType = String(url.searchParams.get('mediaType') ?? '')
+            const name = url.searchParams.get('name') ?? undefined
+            if (sessionId === '') throw guardError('session/attachment-invalid', 'sessionId is required')
+            if (mediaType === '') throw guardError('session/attachment-invalid', 'mediaType is required')
+            const limits = manager.imageLimits()
+            if (limits === null) {
+              throw guardError('session/attachment-invalid', 'image attachments are not available on this host')
+            }
+            const maxBytes = Math.min(limits.maxImageBytes, limits.maxMessageImageBytes)
+            const data = await readBinaryBody(webRequest, maxBytes)
+            const staged = await manager.stageImage(sessionId, { data, mediaType, name })
+            return { ok: true, ...staged }
+          })
+          await writeWebResponse(result, response)
+          return
+        }
+        const body = method === 'POST' || method === 'PUT' ? await readJsonBody(webRequest) : {}
         switch (`${method} ${route}`) {
           case 'GET /config':
             result = await endpoint(async () => ({ ok: true, ...manager.configView() }))
@@ -256,11 +315,23 @@ export function apply(ctx, config = {}) {
           case 'POST /detach':
             result = await endpoint(async () => ({ ok: true, state: await manager.detach(String(body.sessionId ?? '')) }))
             break
-          case 'POST /prompt':
+          case 'POST /images/delete':
             result = await endpoint(async () => ({
               ok: true,
-              ...await manager.prompt(String(body.sessionId ?? ''), String(body.text ?? ''), { requestId: body.requestId }),
+              deleted: manager.deleteStagedImage(String(body.sessionId ?? ''), String(body.receiptId ?? '')),
             }))
+            break
+          case 'POST /prompt':
+            result = await endpoint(async () => {
+              const hasImages = Array.isArray(body.images) && body.images.length > 0
+              const input = hasImages
+                ? { text: String(body.text ?? ''), images: body.images }
+                : String(body.text ?? '')
+              return {
+                ok: true,
+                ...await manager.prompt(String(body.sessionId ?? ''), input, { requestId: body.requestId }),
+              }
+            })
             break
           case 'POST /cancel':
             result = await endpoint(async () => {

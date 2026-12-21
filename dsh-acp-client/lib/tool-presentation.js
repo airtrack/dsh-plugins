@@ -12,7 +12,52 @@
 import { isAbsolute, resolve as resolvePath } from 'node:path'
 
 /** The native DSH tool names this bridge can present. */
-const NATIVE_FAMILIES = ['bash', 'read', 'write', 'edit', 'grep', 'glob', 'web_fetch', 'web_search']
+const NATIVE_FAMILIES = ['bash', 'read', 'read_image', 'write', 'edit', 'grep', 'glob', 'web_fetch', 'web_search']
+
+/** Raster image extensions handled by DSH's native `read_image` card. */
+const IMAGE_PATH_EXT = /\.(?:png|jpe?g|webp|gif)$/iu
+
+function isImagePath(path) {
+  return typeof path === 'string' && IMAGE_PATH_EXT.test(path.trim())
+}
+
+/**
+ * Copy an ACP tool content array with inline base64 image payloads stripped so
+ * multi-megabyte strings never land in session metadata or polling snapshots.
+ * @param {any} content
+ * @param {Map<object, any>} [savedByBlock] optional map from original image block to ImageAttachmentRef
+ * @returns {any[] | undefined}
+ */
+export function stripToolContentImageData(content, savedByBlock) {
+  if (!Array.isArray(content)) return undefined
+  return content.map((entry) => {
+    if (entry === null || typeof entry !== 'object') return entry
+    if (entry.type === 'content' || entry.content !== undefined) {
+      const inner = entry.content
+      if (inner !== null && typeof inner === 'object' && inner.type === 'image') {
+        const ref = savedByBlock?.get(inner)
+        const sanitized = {
+          type: 'image',
+          ...(typeof inner.mimeType === 'string' ? { mimeType: inner.mimeType } : {}),
+          ...(typeof inner.uri === 'string' && inner.uri !== '' ? { uri: inner.uri } : {}),
+          ...(ref?.attachmentId !== undefined ? { attachmentId: ref.attachmentId } : {}),
+        }
+        return { ...entry, content: sanitized }
+      }
+      return entry
+    }
+    if (entry.type === 'image') {
+      const ref = savedByBlock?.get(entry)
+      return {
+        type: 'image',
+        ...(typeof entry.mimeType === 'string' ? { mimeType: entry.mimeType } : {}),
+        ...(typeof entry.uri === 'string' && entry.uri !== '' ? { uri: entry.uri } : {}),
+        ...(ref?.attachmentId !== undefined ? { attachmentId: ref.attachmentId } : {}),
+      }
+    }
+    return entry
+  })
+}
 
 /**
  * One ACP content entry as its payload object. ACP nests text blocks as
@@ -187,7 +232,10 @@ export function classifyToolCall(toolCall) {
   }
   if (call.command !== undefined) return 'bash'
   if (call.kind === 'execute' || /\b(bash|shell|command|exec|run|terminal)\b/.test(words)) return null
-  if (call.kind === 'read' || /\b(read|view|cat|open)\b/.test(words)) return call.path === undefined ? null : 'read'
+  if (call.kind === 'read' || /\b(read|view|cat|open)\b/.test(words)) {
+    if (call.path === undefined) return null
+    return isImagePath(call.path) || /\bread_image\b/i.test(words) ? 'read_image' : 'read'
+  }
   if (call.url !== undefined && (call.kind === 'fetch' || /\b(fetch|http|url|browser|browse)\b/.test(words))) return 'web_fetch'
   if (/\bweb\s*search\b|\bwebsearch\b/.test(words)) return 'web_search'
   if (call.kind === 'search' || /\b(grep|search|find|glob)\b/.test(words)) {
@@ -249,6 +297,8 @@ function nativeArguments(family, call) {
         ...(limit === undefined ? {} : { limit }),
       }
     }
+    case 'read_image':
+      return { file_path: call.path }
     case 'write': {
       const content = writeContentOf(call, undefined)
       return { file_path: call.path, ...(content === undefined ? {} : { content }) }
@@ -558,10 +608,12 @@ function languageForPath(path) {
   return match === null ? undefined : READ_LANGS[match[1].toLowerCase()]
 }
 
+const IMAGE_ENVELOPE = /^<path>[^\n]*<\/path>\n<type>image<\/type>\n<content>\n[\s\S]*\n<\/content>$/u
+
 /**
  * Shape one settled ACP tool call's result for its native destination.
  * @param {any} toolCall - merged tool call plus its `presentation` family.
- * @param {{ cwd?: string, status?: string }} [options]
+ * @param {{ cwd?: string, status?: string, images?: any[] }} [options]
  * @returns {{ content: any[], meta: any } | null} result fields, or null for the fallback builders.
  */
 export function presentToolResult(toolCall, options = {}) {
@@ -570,6 +622,8 @@ export function presentToolResult(toolCall, options = {}) {
   const call = merged(toolCall)
   const cwd = typeof options.cwd === 'string' ? options.cwd : ''
   const status = String(toolCall?.status ?? options.status ?? 'completed')
+  const images = Array.isArray(options.images) ? options.images.filter(Boolean) : []
+  const imageBlocks = images.map(attachment => ({ type: 'image', attachment }))
   const { acp } = acpMeta(toolCall)
   switch (family) {
     case 'bash': {
@@ -580,8 +634,31 @@ export function presentToolResult(toolCall, options = {}) {
       }
       const resolvedCwd = resolvedBashCwd(call, cwd)
       return {
-        content: [{ type: 'text', text: output }],
+        content: [{ type: 'text', text: output }, ...imageBlocks],
         meta: { acp, ...(resolvedCwd === undefined ? {} : { cwd: resolvedCwd }) },
+      }
+    }
+    case 'read_image': {
+      const path = call.path
+      const absolute = absolutePath(cwd, path)
+      const displayPath = absolute ?? path
+      if (images.length > 0 && displayPath !== undefined) {
+        const first = images[0]
+        const summary = `${first.mediaType}, ${first.width}x${first.height}, ${first.bytes} bytes`
+        const hasEnvelope = IMAGE_ENVELOPE.test(call.text)
+        const envelopeText = hasEnvelope
+          ? call.text
+          : `<path>${displayPath}</path>\n<type>image</type>\n<content>\n${summary}\n</content>`
+        const extraText = !hasEnvelope && call.text !== '' ? [{ type: 'text', text: call.text }] : []
+        return {
+          content: [{ type: 'text', text: envelopeText }, ...imageBlocks, ...extraText],
+          meta: { acp, path: displayPath },
+        }
+      }
+      const text = settledText(call, status)
+      return {
+        content: [{ type: 'text', text }, ...imageBlocks],
+        meta: { acp, ...(displayPath === undefined ? {} : { path: displayPath }) },
       }
     }
     case 'read': {
@@ -608,7 +685,7 @@ export function presentToolResult(toolCall, options = {}) {
           text: envelope === null
             ? `<path>${path}</path>\n<type>file</type>\n<content>\n${body}\n</content>`
             : call.text,
-        }],
+        }, ...imageBlocks],
         meta: {
           acp,
           path: absolute ?? path,
@@ -622,28 +699,28 @@ export function presentToolResult(toolCall, options = {}) {
     case 'grep': {
       const text = settledText(call, status)
       const meta = status === 'failed' ? null : grepMetaOf(call, cwd, acp)
-      if (meta !== null) return { content: [{ type: 'text', text }], meta }
+      if (meta !== null) return { content: [{ type: 'text', text }, ...imageBlocks], meta }
       const abs = absolutePath(cwd, call.path)
-      return { content: [{ type: 'text', text }], meta: { acp, ...(abs === undefined ? {} : { path: abs }) } }
+      return { content: [{ type: 'text', text }, ...imageBlocks], meta: { acp, ...(abs === undefined ? {} : { path: abs }) } }
     }
     case 'glob': {
       const text = settledText(call, status)
       const meta = status === 'failed' ? null : globMetaOf(call, cwd, acp)
-      if (meta !== null) return { content: [{ type: 'text', text }], meta }
+      if (meta !== null) return { content: [{ type: 'text', text }, ...imageBlocks], meta }
       const abs = absolutePath(cwd, call.path)
-      return { content: [{ type: 'text', text }], meta: { acp, ...(abs === undefined ? {} : { path: abs }) } }
+      return { content: [{ type: 'text', text }, ...imageBlocks], meta: { acp, ...(abs === undefined ? {} : { path: abs }) } }
     }
     case 'web_search': {
       const text = settledText(call, status)
       const meta = status === 'failed' ? null : webSearchMetaOf(call, status, acp)
-      if (meta !== null) return { content: [{ type: 'text', text }], meta }
-      return { content: [{ type: 'text', text }], meta: { acp } }
+      if (meta !== null) return { content: [{ type: 'text', text }, ...imageBlocks], meta }
+      return { content: [{ type: 'text', text }, ...imageBlocks], meta: { acp } }
     }
     case 'web_fetch': {
       const text = settledText(call, status)
       const meta = webFetchMetaOf(call, status, acp)
-      if (meta !== null) return { content: [{ type: 'text', text }], meta }
-      return { content: [{ type: 'text', text }], meta: { acp } }
+      if (meta !== null) return { content: [{ type: 'text', text }, ...imageBlocks], meta }
+      return { content: [{ type: 'text', text }, ...imageBlocks], meta: { acp } }
     }
     case 'write':
     case 'edit': {
@@ -663,12 +740,12 @@ export function presentToolResult(toolCall, options = {}) {
         if (envelope !== null) meta.diffs = [{ path: call.path, oldText: null, newText: envelope[2] }]
       }
       const text = settledText(call, status)
-      return { content: [{ type: 'text', text }], meta }
+      return { content: [{ type: 'text', text }, ...imageBlocks], meta }
     }
     default: {
       const text = settledText(call, status)
       const absolute = absolutePath(cwd, call.path)
-      return { content: [{ type: 'text', text }], meta: { acp, ...(absolute === undefined ? {} : { path: absolute }) } }
+      return { content: [{ type: 'text', text }, ...imageBlocks], meta: { acp, ...(absolute === undefined ? {} : { path: absolute }) } }
     }
   }
 }
@@ -680,7 +757,7 @@ export function acpMeta(toolCall) {
       title: toolCall?.title ?? undefined,
       kind: toolCall?.kind ?? undefined,
       status: toolCall?.status ?? undefined,
-      content: Array.isArray(toolCall?.content) ? toolCall.content : undefined,
+      content: stripToolContentImageData(toolCall?.content),
       rawInput: toolCall?.rawInput ?? undefined,
       rawOutput: toolCall?.rawOutput ?? undefined,
       locations: Array.isArray(toolCall?.locations) ? toolCall.locations : undefined,

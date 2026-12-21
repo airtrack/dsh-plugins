@@ -280,11 +280,20 @@ export class AcpConnection extends EventEmitter {
     return this.request(methods.agent.session.resume, { sessionId, cwd, mcpServers })
   }
 
-  /** Submit one prompt; resolves when the turn settles. */
-  prompt({ sessionId, content }) {
+  /**
+   * Submit one prompt; resolves when the turn settles.
+   * Accepts either a string `content` or an ordered array of ACP `ContentBlock`s
+   * (`blocks`, or an array passed as `content`).
+   */
+  prompt({ sessionId, content, blocks }) {
+    const prompt = Array.isArray(blocks)
+      ? blocks
+      : Array.isArray(content)
+        ? content
+        : [{ type: 'text', text: String(content ?? '') }]
     return this.request(methods.agent.session.prompt, {
       sessionId,
-      prompt: [{ type: 'text', text: content }],
+      prompt,
     }, { timeoutMs: 0 })
   }
 

@@ -65,6 +65,22 @@ window.__ModuleLoader__.load({
       'composer.on': 'On',
       'composer.off': 'Off',
       'composer.agentMenu': 'ACP agent',
+      'composer.attachImage': 'Attach image',
+      'composer.imagesUnsupported': 'This ACP agent does not support image input.',
+      'composer.imageTypeUnsupported': 'Unsupported image format ({type}). Use PNG, JPEG, WebP, or GIF.',
+      'composer.imageTooLarge': 'Image is too large (max {size}).',
+      'composer.tooManyImages': 'At most {count} images can be attached per message.',
+      'composer.imagesTooLarge': 'Attached images exceed the {size} per-message limit.',
+      'composer.imageUploading': 'Uploading…',
+      'composer.imageUploadFailed': 'Upload failed — click to retry',
+      'composer.imageWaitUpload': 'Wait for images to finish uploading before sending.',
+      'composer.imageFixFailed': 'Remove or retry failed images before sending.',
+      'composer.imageRemove': 'Remove {name}',
+      'composer.imageOpen': 'Preview {name}',
+      'composer.imagePreview': 'Image preview',
+      'composer.imageClosePreview': 'Close preview',
+      'composer.imageDropTitle': 'Drop images to attach',
+      'composer.imageDefaultName': 'Image',
       'tool.pending': 'pending',
       'tool.running': 'running',
       'tool.completed': 'done',
@@ -101,6 +117,8 @@ window.__ModuleLoader__.load({
       'settings.help': 'The command runs from the harness process, so use an absolute path (or set PATH in the environment) when the app cannot see your shell tools. Agents that need a login usually read an API-key environment variable; put it here. Environment values are stored in the file above with owner-only permissions and are shown only in this editor.',
       'settings.example': 'Example',
       'settings.testOk': 'Started: {name} {version} (ACP {protocol})',
+      'settings.testImageYes': ' · images',
+      'settings.testImageNo': ' · text only',
       'settings.testFail': 'Test failed: {message}',
       'settings.loadFail': 'Could not load configuration: {message}',
       'settings.saveFail': 'Could not save: {message}',
@@ -161,6 +179,22 @@ window.__ModuleLoader__.load({
       'composer.on': '开',
       'composer.off': '关',
       'composer.agentMenu': 'ACP Agent',
+      'composer.attachImage': '添加图片',
+      'composer.imagesUnsupported': '当前 ACP Agent 不支持图片输入。',
+      'composer.imageTypeUnsupported': '不支持的图片格式（{type}），请使用 PNG、JPEG、WebP 或 GIF。',
+      'composer.imageTooLarge': '图片体积超出限制（最大 {size}）。',
+      'composer.tooManyImages': '单条消息最多添加 {count} 张图片。',
+      'composer.imagesTooLarge': '图片总大小超出单条消息限制（{size}）。',
+      'composer.imageUploading': '上传中…',
+      'composer.imageUploadFailed': '上传失败，点击重试',
+      'composer.imageWaitUpload': '请等待图片上传完成后再发送。',
+      'composer.imageFixFailed': '请先移除或重试上传失败的图片。',
+      'composer.imageRemove': '移除 {name}',
+      'composer.imageOpen': '预览 {name}',
+      'composer.imagePreview': '图片预览',
+      'composer.imageClosePreview': '关闭预览',
+      'composer.imageDropTitle': '松开以添加图片',
+      'composer.imageDefaultName': '图片',
       'tool.pending': '等待中',
       'tool.running': '执行中',
       'tool.completed': '完成',
@@ -197,6 +231,8 @@ window.__ModuleLoader__.load({
       'settings.help': '命令由 Harness 进程执行，因此当应用看不到你的 shell 工具时请使用绝对路径（或在环境变量里补 PATH）。需要登录的 Agent 通常读取 API Key 环境变量，填在这里即可。环境变量保存在上面的文件中，仅所有者可读写，并且只在这个编辑器里显示。',
       'settings.example': '示例',
       'settings.testOk': '已启动：{name} {version}（ACP {protocol}）',
+      'settings.testImageYes': ' · 支持图片',
+      'settings.testImageNo': ' · 仅文本',
       'settings.testFail': '测试失败：{message}',
       'settings.loadFail': '读取配置失败：{message}',
       'settings.saveFail': '保存失败：{message}',
@@ -209,12 +245,54 @@ window.__ModuleLoader__.load({
 
     // ------------------------------------------------------------------ store
 
+    const EMPTY_IMAGES = Object.freeze([])
+    const DEFAULT_IMAGE_LIMITS = Object.freeze({
+      maxImageBytes: 50 * 1024 * 1024,
+      maxImagesPerMessage: 20,
+      maxMessageImageBytes: 50 * 1024 * 1024,
+      mediaTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
+    })
+
+    function createPreviewUrl(file) {
+      if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && file !== undefined && file !== null) {
+        try { return URL.createObjectURL(file) } catch { /* headless test stub */ }
+      }
+      return ''
+    }
+
+    function revokePreviewUrl(url) {
+      if (typeof url === 'string' && url.startsWith('blob:') && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        try { URL.revokeObjectURL(url) } catch { /* ignore */ }
+      }
+    }
+
+    function inferImageMediaType(file) {
+      const declared = String(file?.type ?? '').split(';', 1)[0].trim().toLowerCase()
+      if (declared === 'image/jpg') return 'image/jpeg'
+      if (declared !== '') return declared
+      const name = String(file?.name ?? '').toLowerCase()
+      if (name.endsWith('.png')) return 'image/png'
+      if (name.endsWith('.jpg') || name.endsWith('.jpeg')) return 'image/jpeg'
+      if (name.endsWith('.webp')) return 'image/webp'
+      if (name.endsWith('.gif')) return 'image/gif'
+      return ''
+    }
+
+    function formatSize(bytes) {
+      if (typeof Primitives.fileSizeText === 'function') return Primitives.fileSizeText(bytes)
+      const n = Number(bytes) || 0
+      if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(n % (1024 * 1024) === 0 ? 0 : 1)} MB`
+      if (n >= 1024) return `${Math.round(n / 1024)} KB`
+      return `${n} B`
+    }
+
     const store = {
       backends: [],
       sessions: new Map(),
       states: new Map(),
       // Drafts outlive the composer: a native approval takeover unmounts it.
       drafts: new Map(),
+      draftImages: new Map(),
       version: 0,
       globalListeners: new Set(),
       sessionListeners: new Map(),
@@ -320,6 +398,17 @@ window.__ModuleLoader__.load({
       rememberDraft(sessionId, text) {
         if (text === '') this.drafts.delete(sessionId)
         else this.drafts.set(sessionId, text)
+      },
+      draftImagesOf(sessionId) {
+        return this.draftImages.get(sessionId) ?? EMPTY_IMAGES
+      },
+      setDraftImages(sessionId, nextOrUpdater) {
+        const current = this.draftImages.get(sessionId) ?? EMPTY_IMAGES
+        const next = typeof nextOrUpdater === 'function' ? nextOrUpdater(current) : nextOrUpdater
+        if (!Array.isArray(next) || next.length === 0) this.draftImages.delete(sessionId)
+        else this.draftImages.set(sessionId, next)
+        this.bumpSession(sessionId)
+        return next
       },
       stateOf(sessionId) {
         return this.states.get(sessionId)
@@ -434,8 +523,41 @@ window.__ModuleLoader__.load({
         this.bumpSession(sessionId)
         return payload.state
       },
-      async prompt(sessionId, text) {
-        await api('/prompt', { method: 'POST', body: { sessionId, text } })
+      async uploadImage(sessionId, file, { mediaType, name } = {}) {
+        const params = new URLSearchParams({
+          sessionId: String(sessionId),
+          mediaType: String(mediaType ?? ''),
+        })
+        if (typeof name === 'string' && name.trim() !== '') params.set('name', name.trim())
+        const response = await fetch(apiUrl(`/images?${params.toString()}`), {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/octet-stream' },
+          body: file,
+        })
+        let payload
+        try {
+          payload = await response.json()
+        } catch {
+          payload = undefined
+        }
+        if (!response.ok || payload?.ok === false) {
+          const message = payload?.error?.message ?? `ACP image upload failed (${response.status})`
+          const error = new Error(message)
+          error.code = payload?.error?.code
+          throw error
+        }
+        return payload
+      },
+      async deleteStagedImage(sessionId, receiptId) {
+        if (typeof receiptId !== 'string' || receiptId === '') return
+        await api('/images/delete', { method: 'POST', body: { sessionId, receiptId } }).catch(() => {})
+      },
+      async prompt(sessionId, text, images) {
+        const body = Array.isArray(images) && images.length > 0
+          ? { sessionId, text, images: images.map(entry => ({ receiptId: entry.receiptId })) }
+          : { sessionId, text }
+        await api('/prompt', { method: 'POST', body })
         this.setSessionRunning(sessionId, true)
         await this.refreshState(sessionId)
       },
@@ -538,6 +660,67 @@ window.__ModuleLoader__.load({
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2, rgba(128,128,128,.35));
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2, rgba(128,128,128,.5));
 }
+.acp-card[data-drag-over="true"] {
+  box-shadow: 0 0 0 1.5px var(--dsw-alias-state-business-primary, var(--dsw-alias-brand-primary, #4d8dff)), var(--dsw-elevation-soft, var(--dsw-shadow-lv2, 0 1px 2px rgba(0,0,0,.06)));
+}
+.acp-drop-hint {
+  position: absolute; inset: 4px; z-index: 4; display: grid; place-items: center;
+  border-radius: calc(var(--dsw-radius-panel, 20px) - 4px);
+  background: color-mix(in srgb, var(--dsw-specific-input-major, var(--dsw-alias-bg-layer-1, #1b1b1f)) 88%, var(--dsw-alias-brand-primary, #4d8dff));
+  color: var(--dsw-alias-label-primary, inherit); font-size: 13px; font-weight: 500;
+  pointer-events: none;
+}
+/* Draft image preview rail inside the composer card, mirroring ComposerAttachments.module.css. */
+.acp-image-rail {
+  display: flex; align-items: center; gap: 8px; min-width: 0; padding: 2px 12px 0;
+  margin-bottom: -6px; overflow-x: auto;
+}
+.acp-image-item { position: relative; flex: none; width: 64px; height: 64px; }
+.acp-image-thumb {
+  display: block; width: 64px; height: 64px; padding: 0; overflow: hidden;
+  border: 0.5px solid var(--dsw-alias-border-l2-darkmode-thin, var(--dsw-alias-border-l2, rgba(128,128,128,.3)));
+  border-radius: var(--dsw-radius-xl, 14px);
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.12));
+  cursor: zoom-in;
+}
+.acp-image-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.acp-image-thumb[data-failed="true"] {
+  border-color: var(--dsw-alias-state-error-primary, #e5544b); cursor: pointer;
+}
+.acp-image-thumb[data-failed="true"] img { opacity: .4; }
+.acp-image-thumb[data-refused="true"] { cursor: default; }
+.acp-image-fail-glyph {
+  position: absolute; inset: 0; display: grid; place-items: center;
+  color: var(--dsw-alias-state-error-primary, #e5544b); pointer-events: none;
+}
+.acp-image-progress {
+  position: absolute; right: 8px; bottom: 6px; left: 8px; height: 2px; overflow: hidden;
+  border-radius: 1px; background: var(--dsw-specific-file-upload-track, rgba(128,128,128,.35));
+  pointer-events: none;
+}
+.acp-image-progress-bar {
+  display: block; width: 35%; height: 100%; border-radius: inherit;
+  background: var(--dsw-alias-brand-primary, #4d8dff);
+  animation: acp-upload-slide 1.2s ease-in-out infinite alternate;
+}
+@keyframes acp-upload-slide { from { transform: translateX(-70%); } to { transform: translateX(220%); } }
+.acp-image-remove {
+  position: absolute; top: 4px; right: 4px; z-index: 1; display: grid; place-items: center;
+  width: 18px; height: 18px; padding: 0; border: none; border-radius: 50%; corner-shape: round;
+  background: var(--dsw-alias-button-contrast-fill, rgba(0,0,0,.72));
+  color: var(--dsw-alias-label-primary-inverted, #fff); cursor: pointer;
+  opacity: 0; transition: opacity 150ms ease;
+}
+.acp-image-remove:focus-visible { opacity: 1; }
+@media (hover: hover) { .acp-image-item:hover .acp-image-remove { opacity: 1; } }
+@media (hover: none), (pointer: coarse) { .acp-image-remove { opacity: 1; } }
+.acp-file-input { display: none; }
+.acp-lightbox-fallback {
+  position: fixed; inset: 0; z-index: 2000; display: grid; place-items: center; padding: 24px;
+  background: rgba(0,0,0,.78);
+}
+.acp-lightbox-fallback img { max-width: 92vw; max-height: 88vh; border-radius: 8px; }
+.acp-tool-images { display: flex; flex-direction: column; gap: 4px; }
 /* Touch screens: a focused text field under 16px makes iOS Safari zoom the
    page, and the card's 14px default sits below that line. The native InputBar
    raises its own card under the same query, so mirror it; a larger Settings
@@ -858,6 +1041,12 @@ window.__ModuleLoader__.load({
     function useAcpState(sessionId) {
       const subscribe = React.useCallback(cb => store.subscribeSession(sessionId, cb), [sessionId])
       const getSnapshot = React.useCallback(() => store.stateOf(sessionId), [sessionId])
+      return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+    }
+
+    function useAcpDraftImages(sessionId) {
+      const subscribe = React.useCallback(cb => store.subscribeSession(sessionId, cb), [sessionId])
+      const getSnapshot = React.useCallback(() => store.draftImagesOf(sessionId), [sessionId])
       return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
     }
 
@@ -1260,6 +1449,86 @@ window.__ModuleLoader__.load({
         h('path', { d: 'M3 5h10M3 11h10', ...stroke }),
         h('circle', { cx: 6, cy: 5, r: 1.5, ...stroke }),
         h('circle', { cx: 10, cy: 11, r: 1.5, ...stroke }))
+    }
+
+    function ImageIcon() {
+      const stroke = { fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round' }
+      return h(SvgIcon, null,
+        h('rect', { x: 2.2, y: 3, width: 11.6, height: 10, rx: 1.8, ...stroke }),
+        h('circle', { cx: 6, cy: 6.4, r: 1, fill: 'currentColor', stroke: 'none' }),
+        h('path', { d: 'M3.2 11.4 6.4 8.4l2.4 2.2 2-1.8 2 2.6', ...stroke }))
+    }
+
+    function CloseGlyph() {
+      if (typeof Primitives.IconCloseFillRegular === 'function') {
+        return h(Primitives.IconCloseFillRegular, { size: 12 })
+      }
+      return h('svg', { viewBox: '0 0 12 12', width: 10, height: 10, 'aria-hidden': true, focusable: false },
+        h('path', { d: 'M3 3l6 6M9 3 3 9', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round' }))
+    }
+
+    function RetryGlyph() {
+      if (typeof Primitives.IconRefreshOutlineRegular === 'function') {
+        return h(Primitives.IconRefreshOutlineRegular, { size: 16 })
+      }
+      return h('svg', { viewBox: '0 0 16 16', width: 16, height: 16, 'aria-hidden': true, focusable: false },
+        h('path', { d: 'M13 8a5 5 0 1 1-1.4-3.5M13 3v2.5h-2.5', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' }))
+    }
+
+    function WarningGlyph() {
+      if (typeof Primitives.IconWarningOutlineRegular === 'function') {
+        return h(Primitives.IconWarningOutlineRegular, { size: 16 })
+      }
+      return h('svg', { viewBox: '0 0 16 16', width: 16, height: 16, 'aria-hidden': true, focusable: false },
+        h('path', { d: 'M8 2.5 14 13H2L8 2.5ZM8 6.5v3M8 11.2h.01', fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round' }))
+    }
+
+    function ImagePreviewRail({ images, t, onRemove, onRetry, onOpen }) {
+      if (!Array.isArray(images) || images.length === 0) return null
+      return h('div', { className: 'acp-image-rail', role: 'list', 'aria-label': t('composer.attachImage') },
+        ...images.map((item) => {
+          const name = item.name || t('composer.imageDefaultName')
+          const failed = item.status === 'error'
+          const uploading = item.status === 'uploading'
+          const title = failed
+            ? (item.refused ? (item.error || t('composer.imageUploadFailed')) : t('composer.imageUploadFailed'))
+            : uploading
+              ? t('composer.imageUploading')
+              : t('composer.imageOpen', { name })
+          return h('div', { key: item.id, className: 'acp-image-item', role: 'listitem' },
+            h(WithTooltip, { label: title },
+              h('button', {
+                type: 'button',
+                className: 'acp-image-thumb',
+                'data-failed': failed ? 'true' : undefined,
+                'data-refused': failed && item.refused ? 'true' : undefined,
+                'aria-busy': uploading ? 'true' : undefined,
+                'aria-label': title,
+                onClick: () => {
+                  if (failed) {
+                    if (!item.refused) onRetry(item.id)
+                    return
+                  }
+                  if (item.previewUrl !== '') onOpen(item)
+                },
+              },
+              item.previewUrl !== '' ? h('img', { src: item.previewUrl, alt: name }) : h('span', { className: 'acp-tool-meta' }, name),
+              failed
+                ? h('span', { className: 'acp-image-fail-glyph', 'aria-hidden': true },
+                  item.refused ? h(WarningGlyph) : h(RetryGlyph))
+                : null)),
+            uploading
+              ? h('span', { className: 'acp-image-progress', 'aria-hidden': true },
+                h('span', { className: 'acp-image-progress-bar' }))
+              : null,
+            h('button', {
+              type: 'button',
+              className: 'acp-image-remove',
+              'aria-label': t('composer.imageRemove', { name }),
+              title: t('composer.imageRemove', { name }),
+              onClick: () => onRemove(item.id),
+            }, h(CloseGlyph)))
+        }))
     }
 
     /** Pick the compact glyph for one config option's category. */
@@ -1731,6 +2000,7 @@ window.__ModuleLoader__.load({
     function AcpComposer(props) {
       const { sessionId, t } = props
       const state = useAcpState(sessionId)
+      const images = useAcpDraftImages(sessionId)
       useAcpPolling(sessionId)
       // The chain slot mounts only for the selected Session; treat that as
       // viewing it and clear the unread completed dot.
@@ -1749,9 +2019,19 @@ window.__ModuleLoader__.load({
       const [showLogs, setShowLogs] = React.useState(false)
       const [menuOpen, setMenuOpen] = React.useState(false)
       const [menuAlign, setMenuAlign] = React.useState('left')
+      const [dragOver, setDragOver] = React.useState(false)
+      const [previewImage, setPreviewImage] = React.useState(null)
       const textarea = React.useRef(null)
+      const fileInput = React.useRef(null)
+      const dragDepth = React.useRef(0)
       const agentAnchor = React.useRef(null)
       const ime = useCompositionGuard()
+
+      React.useEffect(() => {
+        if (previewImage !== null && !images.some(item => item.id === previewImage.id)) {
+          setPreviewImage(null)
+        }
+      }, [images, previewImage])
 
       // The textarea grows with its text; .acp-scroll is the capped scrollport.
       React.useEffect(() => {
@@ -1778,6 +2058,13 @@ window.__ModuleLoader__.load({
       const running = state?.running === true
       const connected = state?.status !== 'error'
       const attached = state?.attached === true
+      const imageLimits = state?.imageLimits !== null && state?.imageLimits !== undefined ? state.imageLimits : null
+      const imageCapability = state?.capabilities?.image
+      const canAttachImages = attached === true && imageLimits !== null && imageCapability !== false
+      const effectiveLimits = imageLimits ?? DEFAULT_IMAGE_LIMITS
+      const acceptImages = Array.isArray(effectiveLimits.mediaTypes) && effectiveLimits.mediaTypes.length > 0
+        ? effectiveLimits.mediaTypes.join(',')
+        : DEFAULT_IMAGE_LIMITS.mediaTypes.join(',')
       const reading = usageReading(state?.usage ?? null)
       const modes = state?.modes ?? null
       const currentModeId = state?.currentModeId ?? modes?.currentModeId
@@ -1798,16 +2085,143 @@ window.__ModuleLoader__.load({
         if (document.activeElement === textarea.current) event.preventDefault()
       }
 
+      const startImageUpload = React.useCallback((draftId, file, mediaType, name) => {
+        void store.uploadImage(sessionId, file, { mediaType, name }).then(
+          (payload) => {
+            const exists = store.draftImagesOf(sessionId).some(entry => entry.id === draftId)
+            if (!exists) {
+              void store.deleteStagedImage(sessionId, payload.receiptId)
+              return
+            }
+            store.setDraftImages(sessionId, current => current.map(entry => entry.id === draftId
+              ? {
+                ...entry,
+                status: 'ready',
+                receiptId: payload.receiptId,
+                image: payload.image,
+                error: undefined,
+                refused: false,
+              }
+              : entry))
+          },
+          (uploadError) => {
+            const exists = store.draftImagesOf(sessionId).some(entry => entry.id === draftId)
+            if (!exists) return
+            const refused = uploadError?.code === 'session/attachment-invalid'
+            store.setDraftImages(sessionId, current => current.map(entry => entry.id === draftId
+              ? {
+                ...entry,
+                status: 'error',
+                error: uploadError?.message ?? String(uploadError),
+                refused,
+              }
+              : entry))
+          },
+        )
+      }, [sessionId])
+
+      const addImageFiles = React.useCallback((rawFiles) => {
+        const files = Array.from(rawFiles ?? []).filter(file => file !== null && file !== undefined)
+        if (files.length === 0) return
+        if (!canAttachImages) {
+          setLocalError(t('composer.imagesUnsupported'))
+          return
+        }
+        const allowed = Array.isArray(effectiveLimits.mediaTypes) ? effectiveLimits.mediaTypes : DEFAULT_IMAGE_LIMITS.mediaTypes
+        const maxSingle = Math.min(effectiveLimits.maxImageBytes ?? DEFAULT_IMAGE_LIMITS.maxImageBytes, effectiveLimits.maxMessageImageBytes ?? DEFAULT_IMAGE_LIMITS.maxMessageImageBytes)
+        const maxCount = effectiveLimits.maxImagesPerMessage ?? DEFAULT_IMAGE_LIMITS.maxImagesPerMessage
+        const maxTotal = effectiveLimits.maxMessageImageBytes ?? DEFAULT_IMAGE_LIMITS.maxMessageImageBytes
+        const existing = store.draftImagesOf(sessionId)
+        let runningCount = existing.length
+        let runningBytes = existing.reduce((sum, item) => sum + (Number(item.bytes) || 0), 0)
+        const accepted = []
+        let firstError
+        for (const file of files) {
+          const mediaType = inferImageMediaType(file)
+          if (!allowed.includes(mediaType)) {
+            firstError ??= t('composer.imageTypeUnsupported', { type: mediaType || file.name || 'unknown' })
+            continue
+          }
+          const size = Number(file.size) || 0
+          if (size > maxSingle) {
+            firstError ??= t('composer.imageTooLarge', { size: formatSize(maxSingle) })
+            continue
+          }
+          if (runningCount + 1 > maxCount) {
+            firstError ??= t('composer.tooManyImages', { count: maxCount })
+            continue
+          }
+          if (runningBytes + size > maxTotal) {
+            firstError ??= t('composer.imagesTooLarge', { size: formatSize(maxTotal) })
+            continue
+          }
+          runningCount += 1
+          runningBytes += size
+          accepted.push({
+            id: `draft-img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+            file,
+            name: typeof file.name === 'string' && file.name !== '' ? file.name : t('composer.imageDefaultName'),
+            mediaType,
+            bytes: size,
+            previewUrl: createPreviewUrl(file),
+            status: 'uploading',
+          })
+        }
+        if (firstError !== undefined) setLocalError(firstError)
+        else setLocalError(undefined)
+        if (accepted.length === 0) return
+        store.setDraftImages(sessionId, current => [...current, ...accepted])
+        for (const item of accepted) {
+          startImageUpload(item.id, item.file, item.mediaType, item.name)
+        }
+      }, [canAttachImages, effectiveLimits, sessionId, startImageUpload, t])
+
+      const removeImage = React.useCallback((draftId) => {
+        const existing = store.draftImagesOf(sessionId).find(entry => entry.id === draftId)
+        if (existing === undefined) return
+        revokePreviewUrl(existing.previewUrl)
+        if (existing.receiptId !== undefined) void store.deleteStagedImage(sessionId, existing.receiptId)
+        store.setDraftImages(sessionId, current => current.filter(entry => entry.id !== draftId))
+      }, [sessionId])
+
+      const retryImage = React.useCallback((draftId) => {
+        const existing = store.draftImagesOf(sessionId).find(entry => entry.id === draftId)
+        if (existing === undefined || existing.refused) return
+        store.setDraftImages(sessionId, current => current.map(entry => entry.id === draftId
+          ? { ...entry, status: 'uploading', error: undefined }
+          : entry))
+        startImageUpload(existing.id, existing.file, existing.mediaType, existing.name)
+      }, [sessionId, startImageUpload])
+
+      const uploadingCount = images.filter(item => item.status === 'uploading').length
+      const failedCount = images.filter(item => item.status === 'error').length
+      const hasDraftContent = draft.trim() !== '' || images.length > 0
+
       const send = async () => {
         const text = draft.trim()
-        if (text === '' || running || sending) return
+        const currentImages = store.draftImagesOf(sessionId)
+        if ((text === '' && currentImages.length === 0) || running || sending) return
+        if (currentImages.some(item => item.status === 'uploading')) {
+          setLocalError(t('composer.imageWaitUpload'))
+          return
+        }
+        if (currentImages.some(item => item.status === 'error')) {
+          setLocalError(t('composer.imageFixFailed'))
+          return
+        }
+        const readyImages = currentImages.filter(item => item.status === 'ready')
         setDraft('')
+        if (readyImages.length > 0) store.setDraftImages(sessionId, [])
         setSending(true)
         setLocalError(undefined)
         try {
-          await store.prompt(sessionId, text)
+          await store.prompt(sessionId, text, readyImages)
+          for (const item of readyImages) revokePreviewUrl(item.previewUrl)
         } catch (promptError) {
           setDraft(text)
+          if (readyImages.length > 0) {
+            store.setDraftImages(sessionId, current => [...readyImages, ...current])
+          }
           setLocalError(promptError.message ?? String(promptError))
         } finally {
           setSending(false)
@@ -1840,6 +2254,61 @@ window.__ModuleLoader__.load({
         window.setTimeout(() => textarea.current?.focus(), 0)
       }
 
+      const onPaste = (event) => {
+        const clipboard = event?.clipboardData
+        if (clipboard === undefined || clipboard === null) return
+        const pasted = []
+        if (clipboard.items !== undefined && clipboard.items !== null) {
+          for (const item of Array.from(clipboard.items)) {
+            if (item?.kind === 'file') {
+              const file = item.getAsFile?.()
+              if (file !== null && file !== undefined) pasted.push(file)
+            }
+          }
+        }
+        if (pasted.length === 0 && clipboard.files !== undefined && clipboard.files !== null) {
+          for (const file of Array.from(clipboard.files)) pasted.push(file)
+        }
+        const imageFiles = pasted.filter(file => inferImageMediaType(file).startsWith('image/'))
+        if (imageFiles.length === 0) return
+        event.preventDefault()
+        addImageFiles(imageFiles)
+      }
+
+      const hasFilesTransfer = (transfer) => {
+        if (transfer === undefined || transfer === null) return false
+        const types = Array.from(transfer.types ?? [])
+        return types.includes('Files') || (transfer.files?.length ?? 0) > 0
+      }
+
+      const onDragEnter = (event) => {
+        if (!hasFilesTransfer(event?.dataTransfer)) return
+        event.preventDefault()
+        dragDepth.current += 1
+        setDragOver(true)
+      }
+
+      const onDragOver = (event) => {
+        if (!hasFilesTransfer(event?.dataTransfer)) return
+        event.preventDefault()
+        if (event.dataTransfer) event.dataTransfer.dropEffect = canAttachImages ? 'copy' : 'none'
+      }
+
+      const onDragLeave = (event) => {
+        if (dragDepth.current <= 0) return
+        dragDepth.current -= 1
+        if (dragDepth.current === 0) setDragOver(false)
+      }
+
+      const onDrop = (event) => {
+        dragDepth.current = 0
+        setDragOver(false)
+        if (!hasFilesTransfer(event?.dataTransfer)) return
+        event.preventDefault()
+        const dropped = Array.from(event.dataTransfer.files ?? [])
+        if (dropped.length > 0) addImageFiles(dropped)
+      }
+
       const status = state === undefined
         ? { tone: 'idle', dot: 'connecting', text: t('composer.connecting', { name: backendName }) }
         : running || sending
@@ -1865,7 +2334,7 @@ window.__ModuleLoader__.load({
         }
         : {
           mode: 'send',
-          disabled: draft.trim() === '' || attached !== true || sending,
+          disabled: !hasDraftContent || attached !== true || sending || uploadingCount > 0 || failedCount > 0,
           sending,
           label: t('composer.send'),
           onClick: send,
@@ -1893,78 +2362,135 @@ window.__ModuleLoader__.load({
             key: permission.id, permission, t, sessionId, onError: setLocalError,
           }))
           : null,
-        h('div', { className: 'acp-card' },
-          h('div', { className: 'acp-scroll' },
-            h('textarea', {
-              ref: textarea,
-              className: 'acp-textarea',
-              value: draft,
-              placeholder: state === undefined
-                ? t('composer.connecting', { name: backendName })
-                : t('composer.placeholder', { name: backendName }),
-              disabled: attached !== true,
-              rows: 1,
-              onChange: event => setDraft(event.target.value),
-              ...ime.handlers,
-              onKeyDown: (event) => {
-                if (event.key === 'Enter' && !event.shiftKey && !ime.isActive(event)) {
-                  event.preventDefault()
-                  if (running) {
-                    // ACP has no steering queue: the draft waits for this turn.
-                    const wait = t('composer.wait')
-                    setLocalError(wait)
-                    window.setTimeout(() => setLocalError(current => current === wait ? undefined : current), 4000)
-                  } else void send()
-                }
+        h('div', {
+          className: 'acp-card',
+          'data-drag-over': dragOver && canAttachImages ? 'true' : undefined,
+          onDragEnter,
+          onDragOver,
+          onDragLeave,
+          onDrop,
+        },
+        dragOver && canAttachImages
+          ? h('div', { className: 'acp-drop-hint', 'aria-hidden': true }, t('composer.imageDropTitle'))
+          : null,
+        h(ImagePreviewRail, {
+          images,
+          t,
+          onRemove: removeImage,
+          onRetry: retryImage,
+          onOpen: setPreviewImage,
+        }),
+        h('div', { className: 'acp-scroll' },
+          h('textarea', {
+            ref: textarea,
+            className: 'acp-textarea',
+            value: draft,
+            placeholder: state === undefined
+              ? t('composer.connecting', { name: backendName })
+              : t('composer.placeholder', { name: backendName }),
+            disabled: attached !== true,
+            rows: 1,
+            onChange: event => setDraft(event.target.value),
+            onPaste,
+            ...ime.handlers,
+            onKeyDown: (event) => {
+              if (event.key === 'Enter' && !event.shiftKey && !ime.isActive(event)) {
+                event.preventDefault()
+                if (running) {
+                  // ACP has no steering queue: the draft waits for this turn.
+                  const wait = t('composer.wait')
+                  setLocalError(wait)
+                  window.setTimeout(() => setLocalError(current => current === wait ? undefined : current), 4000)
+                } else void send()
+              }
+            },
+          })),
+        h('div', { className: 'acp-bar' },
+          canAttachImages || commands.length > 0 || hasModes
+            ? h('div', { className: 'acp-tools' },
+              canAttachImages
+                ? h(React.Fragment, null,
+                  h('input', {
+                    ref: fileInput,
+                    type: 'file',
+                    className: 'acp-file-input',
+                    accept: acceptImages,
+                    multiple: true,
+                    onChange: (event) => {
+                      addImageFiles(event.target.files)
+                      event.target.value = ''
+                    },
+                  }),
+                  h(WithTooltip, { label: t('composer.attachImage') },
+                    h('button', {
+                      type: 'button',
+                      className: 'acp-add acp-attach-image',
+                      title: t('composer.attachImage'),
+                      'aria-label': t('composer.attachImage'),
+                      onMouseDown: keepFocus,
+                      onClick: () => fileInput.current?.click?.(),
+                    }, h(ImageIcon))))
+                : null,
+              commands.length > 0
+                ? h(CommandsButton, { commands, t, keepFocus, onInsert: insertCommand })
+                : null,
+              h(ModeChip, { modes, currentModeId, t, sessionId, onError: setLocalError, keepFocus }))
+            : null,
+          h('div', { className: 'acp-trailing' },
+            h(PopupMenu, {
+              open: menuOpen,
+              onClose: () => setMenuOpen(false),
+              align: menuAlign,
+              side: 'top',
+              title: t('composer.agentMenu'),
+              items: [
+                { id: 'logs', label: t('composer.logs') },
+              ],
+              selectedIds: showLogs ? ['logs'] : [],
+              onSelect: (id) => {
+                setMenuOpen(false)
+                if (id === 'logs') setShowLogs(value => !value)
               },
+              anchor: h('button', {
+                ref: agentAnchor,
+                type: 'button',
+                className: 'acp-chip acp-chip-agent',
+                'aria-haspopup': 'menu',
+                'aria-expanded': menuOpen,
+                'aria-label': `${t('composer.attachedTo')} · ${backendName}`,
+                title: `${t('composer.attachedTo')} · ${backendName}`,
+                onMouseDown: keepFocus,
+                onClick: () => {
+                  if (menuOpen !== true) setMenuAlign(menuAlignOf(agentAnchor))
+                  setMenuOpen(value => !value)
+                },
+              },
+              h(StatusDot, { state: running || sending ? 'busy' : connected ? 'idle' : 'error' }),
+              h('span', { className: 'acp-chip-label' }, backendName),
+              h(GlyphChevron, { open: menuOpen })),
+            }),
+            ...configOptions.map(option => h(ConfigChip, {
+              key: option.id, option, t, sessionId, onError: setLocalError, keepFocus,
             })),
-          h('div', { className: 'acp-bar' },
-            commands.length > 0 || hasModes
-              ? h('div', { className: 'acp-tools' },
-                commands.length > 0
-                  ? h(CommandsButton, { commands, t, keepFocus, onInsert: insertCommand })
-                  : null,
-                h(ModeChip, { modes, currentModeId, t, sessionId, onError: setLocalError, keepFocus }))
-              : null,
-            h('div', { className: 'acp-trailing' },
-              h(PopupMenu, {
-                open: menuOpen,
-                onClose: () => setMenuOpen(false),
-                align: menuAlign,
-                side: 'top',
-                title: t('composer.agentMenu'),
-                items: [
-                  { id: 'logs', label: t('composer.logs') },
-                ],
-                selectedIds: showLogs ? ['logs'] : [],
-                onSelect: (id) => {
-                  setMenuOpen(false)
-                  if (id === 'logs') setShowLogs(value => !value)
-                },
-                anchor: h('button', {
-                  ref: agentAnchor,
-                  type: 'button',
-                  className: 'acp-chip acp-chip-agent',
-                  'aria-haspopup': 'menu',
-                  'aria-expanded': menuOpen,
-                  'aria-label': `${t('composer.attachedTo')} · ${backendName}`,
-                  title: `${t('composer.attachedTo')} · ${backendName}`,
-                  onMouseDown: keepFocus,
-                  onClick: () => {
-                    if (menuOpen !== true) setMenuAlign(menuAlignOf(agentAnchor))
-                    setMenuOpen(value => !value)
-                  },
-                },
-                h(StatusDot, { state: running || sending ? 'busy' : connected ? 'idle' : 'error' }),
-                h('span', { className: 'acp-chip-label' }, backendName),
-                h(GlyphChevron, { open: menuOpen })),
-              }),
-              ...configOptions.map(option => h(ConfigChip, {
-                key: option.id, option, t, sessionId, onError: setLocalError, keepFocus,
-              })),
-              planEntries.length > 0 ? h(PlanChip, { plan: planEntries, t, keepFocus }) : null,
-              h(PrimaryButton, primary))),
+            planEntries.length > 0 ? h(PlanChip, { plan: planEntries, t, keepFocus }) : null,
+            h(PrimaryButton, primary))),
         ),
+        previewImage !== null
+          ? (typeof Primitives.ImageLightbox === 'function'
+            ? h(Primitives.ImageLightbox, {
+              src: previewImage.previewUrl,
+              alt: previewImage.name || t('composer.imageDefaultName'),
+              labels: { dialog: t('composer.imagePreview'), close: t('composer.imageClosePreview') },
+              onClose: () => setPreviewImage(null),
+            })
+            : h('div', {
+              className: 'acp-lightbox-fallback',
+              role: 'dialog',
+              'aria-modal': 'true',
+              'aria-label': t('composer.imagePreview'),
+              onClick: () => setPreviewImage(null),
+            }, h('img', { src: previewImage.previewUrl, alt: previewImage.name || t('composer.imageDefaultName') })))
+          : null,
         h('div', { className: 'acp-dock' },
           h('span', { className: 'acp-status', 'data-tone': status.tone },
             h(StatusDot, { state: status.dot }),
@@ -2014,7 +2540,7 @@ window.__ModuleLoader__.load({
       return { settled, args, meta, title, kind, status }
     }
 
-    function renderAcpToolBody({ settled, block, textBlocks, diffs, rawInput, rawOutput, status, inspect, t }) {
+    function renderAcpToolBody({ settled, block, textBlocks, resultImages, diffs, rawInput, rawOutput, status, inspect, loadImage, renderFactorySlot, t }) {
       const diffLabels = {
         codeLabel: t('tool.code'),
         wrapLabel: t('tool.wrap'),
@@ -2027,6 +2553,17 @@ window.__ModuleLoader__.load({
         expand: count => t('tool.expand', { count }),
       }
       return [
+        resultImages.length > 0
+          ? (typeof renderFactorySlot === 'function' && typeof loadImage === 'function'
+            ? h('div', { key: 'images', className: 'acp-tool-images' },
+              renderFactorySlot('conversation.images.content', {
+                images: resultImages,
+                loadImage,
+                align: 'start',
+              }))
+            : h('div', { key: 'images-meta', className: 'acp-tool-meta' },
+              resultImages.map(entry => `${entry.attachment.mediaType ?? 'image'} (${entry.attachment.width ?? '?'}x${entry.attachment.height ?? '?'})`).join(', ')))
+          : null,
         ...textBlocks.map((text, index) => h('pre', { key: `text-${index}`, className: 'acp-tool-pre' }, text)),
         diffs.length > 0 && typeof Primitives.DiffBlock === 'function'
           ? h(Primitives.DiffBlock, {
@@ -2049,7 +2586,7 @@ window.__ModuleLoader__.load({
             `${block.error.name ?? 'error'}${block.error.code === undefined ? '' : ` (${block.error.code})`}`
             + (block.error.reason === undefined ? '' : `: ${block.error.reason}`))
           : null,
-        textBlocks.length === 0 && diffs.length === 0 && rawInput === undefined && rawOutput === undefined && !(settled && block?.error !== undefined)
+        resultImages.length === 0 && textBlocks.length === 0 && diffs.length === 0 && rawInput === undefined && rawOutput === undefined && !(settled && block?.error !== undefined)
           ? h('div', { key: 'empty', className: 'acp-tool-meta' }, toolStatusLabel(status, t))
           : null,
         typeof inspect === 'function' && typeof Primitives.InspectButton === 'function'
@@ -2059,20 +2596,25 @@ window.__ModuleLoader__.load({
     }
 
     function renderAcpToolView(props, open, toggle) {
-      const { block, callId, inspect, t } = props
+      const { block, callId, inspect, loadImage, renderFactorySlot, t } = props
       const { settled, meta, title, kind, status } = toolStatusOf(props)
       const content = Array.isArray(meta?.content) ? meta.content : []
       const textBlocks = content
         .map(entry => entry?.type === 'content' ? entry.content : entry)
         .filter(entry => entry !== null && typeof entry === 'object' && entry.type === 'text')
         .map(entry => String(entry.text ?? ''))
+      const resultImages = settled && Array.isArray(block?.content)
+        ? block.content
+          .filter(entry => entry !== null && typeof entry === 'object' && entry.type === 'image' && entry.attachment !== null && entry.attachment !== undefined)
+          .map(entry => ({ attachment: entry.attachment }))
+        : []
       const diffs = content.filter(entry => entry?.type === 'diff')
       const rawInput = meta?.rawInput ?? (settled ? parseJson(block?.call?.argsRaw) : parseJson(block?.argsRaw))?.rawInput
       const rawOutput = meta?.rawOutput
-      const hasBody = textBlocks.length > 0 || diffs.length > 0 || rawInput !== undefined || rawOutput !== undefined || (settled && block?.error !== undefined)
+      const hasBody = resultImages.length > 0 || textBlocks.length > 0 || diffs.length > 0 || rawInput !== undefined || rawOutput !== undefined || (settled && block?.error !== undefined)
       const dotState = status === 'completed' ? 'running' : status === 'failed' ? 'error' : status === 'in_progress' ? 'connecting' : 'idle'
       const bodyNodes = open
-        ? renderAcpToolBody({ settled, block, textBlocks, diffs, rawInput, rawOutput, status, inspect, t })
+        ? renderAcpToolBody({ settled, block, textBlocks, resultImages, diffs, rawInput, rawOutput, status, inspect, loadImage, renderFactorySlot, t })
         : undefined
 
       if (typeof Primitives.DisclosureRow === 'function') {
@@ -2204,7 +2746,9 @@ window.__ModuleLoader__.load({
                   name: result.agentInfo?.name ?? 'agent',
                   version: result.agentInfo?.version ?? '',
                   protocol: result.protocolVersion ?? '?',
-                })
+                }) + (result.capabilities?.promptCapabilities?.image === true
+                  ? t('settings.testImageYes')
+                  : t('settings.testImageNo'))
                 : t('settings.testFail', { message: result.message ?? 'unknown error' }))
             : null))
     }
