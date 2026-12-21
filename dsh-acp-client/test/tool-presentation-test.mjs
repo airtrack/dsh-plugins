@@ -290,5 +290,113 @@ console.log('Batch 1 native card alignment (bash workdir, read offset, search & 
     JSON.stringify(wfRes?.meta))
 }
 
+// ------------------------------------------------------------------ PascalCase & multi-edit inputs
+console.log('PascalCase and multi-edit tool arguments (deliverables compatibility)')
+{
+  const agyWrite = presentToolCall({
+    title: 'File src/new.ts',
+    kind: 'edit',
+    rawInput: { Path: '/work/project/src/new.ts', Content: 'export const ok = true\n', Overwrite: true },
+  })
+  const agyWriteArgs = JSON.parse(agyWrite.arguments)
+  check('PascalCase Content -> write family', agyWrite.family === 'write', agyWrite.family)
+  check('PascalCase write extracts file_path and content',
+    agyWriteArgs.file_path === '/work/project/src/new.ts' && agyWriteArgs.content === 'export const ok = true\n',
+    agyWrite.arguments)
+
+  const agyEmptyWrite = presentToolCall({
+    title: 'File src/empty.ts',
+    kind: 'edit',
+    rawInput: { Path: '/work/project/src/empty.ts', Content: '' },
+  })
+  check('empty string Content still classifies as write with content=""',
+    agyEmptyWrite.family === 'write' && JSON.parse(agyEmptyWrite.arguments).content === '',
+    agyEmptyWrite.arguments)
+
+  const agyEdit = presentToolCall({
+    title: 'File src/app.ts',
+    kind: 'edit',
+    rawInput: { Path: '/work/project/src/app.ts', Target: 'oldLine()', Replacement: 'newLine()' },
+  })
+  const agyEditArgs = JSON.parse(agyEdit.arguments)
+  check('PascalCase Target/Replacement -> edit family', agyEdit.family === 'edit', agyEdit.family)
+  check('PascalCase edit extracts old_string and new_string',
+    agyEditArgs.file_path === '/work/project/src/app.ts'
+      && agyEditArgs.old_string === 'oldLine()'
+      && agyEditArgs.new_string === 'newLine()',
+    agyEdit.arguments)
+
+  const agyDeleteEdit = presentToolCall({
+    title: 'File src/app.ts',
+    kind: 'edit',
+    rawInput: { Path: '/work/project/src/app.ts', Target: 'removeMe()\n', Replacement: '' },
+  })
+  const agyDeleteArgs = JSON.parse(agyDeleteEdit.arguments)
+  check('edit deletion with empty Replacement keeps new_string=""',
+    agyDeleteEdit.family === 'edit' && agyDeleteArgs.old_string === 'removeMe()\n' && agyDeleteArgs.new_string === '',
+    agyDeleteEdit.arguments)
+
+  const agyMultiEdit = presentToolCall({
+    title: 'File src/app.ts',
+    kind: 'edit',
+    rawInput: {
+      Path: '/work/project/src/app.ts',
+      Edits: [
+        { Target: 'const x = 1', Replacement: 'const x = 2' },
+        { Target: 'const y = 3', Replacement: 'const y = 4' },
+      ],
+    },
+  })
+  const agyMultiArgs = JSON.parse(agyMultiEdit.arguments)
+  check('multi-edit Edits -> edit family with non-equal old_string/new_string',
+    agyMultiEdit.family === 'edit'
+      && agyMultiArgs.file_path === '/work/project/src/app.ts'
+      && agyMultiArgs.old_string === 'const x = 1\nconst y = 3'
+      && agyMultiArgs.new_string === 'const x = 2\nconst y = 4',
+    agyMultiEdit.arguments)
+
+  const oldNewCamel = presentToolCall({
+    title: 'Edit src/app.ts',
+    kind: 'other',
+    rawInput: { filePath: 'src/app.ts', oldText: 'before', newText: 'after' },
+  })
+  check('camelCase oldText/newText stays edit (not write)',
+    oldNewCamel.family === 'edit'
+      && JSON.parse(oldNewCamel.arguments).old_string === 'before'
+      && JSON.parse(oldNewCamel.arguments).new_string === 'after',
+    JSON.stringify(oldNewCamel))
+
+  const diffOnlyEdit = presentToolCall({
+    title: 'Edit src/app.ts',
+    kind: 'edit',
+    rawInput: { file_path: 'src/app.ts' },
+    content: [{ type: 'diff', path: 'src/app.ts', oldText: 'a\n', newText: 'b\n' }],
+  })
+  check('edit with diff block on tool_call populates old_string/new_string',
+    diffOnlyEdit.family === 'edit'
+      && JSON.parse(diffOnlyEdit.arguments).old_string === 'a\n'
+      && JSON.parse(diffOnlyEdit.arguments).new_string === 'b\n',
+    diffOnlyEdit.arguments)
+
+  const agyRead = {
+    title: 'File src/app.ts',
+    kind: 'read',
+    rawInput: { Path: '/work/project/src/app.ts', StartLine: 50, EndLine: 70 },
+    content: [{ type: 'content', content: { type: 'text', text: 'line 50\nline 51' } }],
+  }
+  const agyReadPres = presentToolCall(agyRead)
+  const agyReadArgs = JSON.parse(agyReadPres.arguments)
+  const agyReadRes = presentToolResult({ ...agyRead, presentation: agyReadPres }, { cwd })
+  check('PascalCase read extracts file_path, offset, limit',
+    agyReadPres.family === 'read'
+      && agyReadArgs.file_path === '/work/project/src/app.ts'
+      && agyReadArgs.offset === 50
+      && agyReadArgs.limit === 21,
+    agyReadPres.arguments)
+  check('PascalCase read result preserves StartLine offset',
+    agyReadRes?.meta?.offset === 50 && agyReadRes?.meta?.lines?.[0]?.number === 50,
+    JSON.stringify(agyReadRes?.meta))
+}
+
 console.log(failures === 0 ? 'TOOL PRESENTATION OK' : `TOOL PRESENTATION FAILURES: ${failures}`)
 process.exit(failures === 0 ? 0 : 1)

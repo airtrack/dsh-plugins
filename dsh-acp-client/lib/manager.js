@@ -20,6 +20,7 @@ import { randomUUID } from 'node:crypto'
 import { copyFile, mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { AcpConnection, AcpError, permissionResponse, readTextFileWithin, writeTextFileWithin } from './acp.js'
+import { applyEditsToChunks, normalizeMarkdownFileLinksWithEdits } from './markdown-links.js'
 import { presentToolCall, presentToolResult } from './tool-presentation.js'
 
 const PLUGIN_ID = 'acp-client'
@@ -1969,19 +1970,31 @@ export class AcpManager {
     if (pending.text.length === 0 && pending.reasoning.length === 0 && toolCalls.length === 0) return
     this.#ensureStep(record)
     const content = []
-    if (pending.reasoning.length > 0) {
-      content.push({ type: 'reasoning', text: pending.reasoning.map(chunk => chunk.text).join('') })
+    const normalizedReasoning = pending.reasoning.length > 0
+      ? normalizeMarkdownFileLinksWithEdits(pending.reasoning.map(chunk => chunk.text).join(''))
+      : undefined
+    const normalizedText = pending.text.length > 0
+      ? normalizeMarkdownFileLinksWithEdits(pending.text.map(chunk => chunk.text).join(''))
+      : undefined
+    if (normalizedReasoning !== undefined) {
+      content.push({ type: 'reasoning', text: normalizedReasoning.text })
     }
-    if (pending.text.length > 0) {
-      content.push({ type: 'text', text: pending.text.map(chunk => chunk.text).join('') })
+    if (normalizedText !== undefined) {
+      content.push({ type: 'text', text: normalizedText.text })
     }
     for (const call of toolCalls) {
       content.push({ type: 'tool-call', id: call.callId, name: call.name ?? TOOL_NAME, arguments: call.arguments })
     }
     const stream = []
     let streamIndex = 0
-    if (pending.reasoning.length > 0) stream.push(streamRecord('reasoning-chunks', pending.reasoning, streamIndex++))
-    if (pending.text.length > 0) stream.push(streamRecord('text-chunks', pending.text, streamIndex++))
+    if (normalizedReasoning !== undefined) {
+      const chunks = applyEditsToChunks(pending.reasoning, normalizedReasoning.edits)
+      stream.push(streamRecord('reasoning-chunks', chunks, streamIndex++))
+    }
+    if (normalizedText !== undefined) {
+      const chunks = applyEditsToChunks(pending.text, normalizedText.edits)
+      stream.push(streamRecord('text-chunks', chunks, streamIndex++))
+    }
     for (const call of toolCalls) {
       stream.push({
         type: 'tool-call-chunks',

@@ -56,6 +56,73 @@ function firstString(...values) {
   return undefined
 }
 
+function firstNonEmptyString(...values) {
+  for (const value of values) if (typeof value === 'string' && value.length > 0) return value
+  return undefined
+}
+
+function firstDefinedString(...values) {
+  for (const value of values) if (typeof value === 'string') return value
+  return undefined
+}
+
+/** Extract an `{ oldText, newText }` edit pair from direct fields, multi-edit arrays, or ACP diff blocks. */
+function editPairOf(call) {
+  const args = call.args
+  const directOld = firstNonEmptyString(
+    args.old_string, args.old_str, args.oldText, args.old_text, args.Target, args.target,
+  )
+  const directNew = firstDefinedString(
+    args.new_string, args.new_str, args.newText, args.new_text, args.Replacement, args.replacement,
+  )
+  if (directOld !== undefined && directNew !== undefined) {
+    return { oldText: directOld, newText: directNew }
+  }
+
+  const rawEdits = Array.isArray(args.Edits) ? args.Edits : Array.isArray(args.edits) ? args.edits : undefined
+  if (rawEdits !== undefined) {
+    const pairs = []
+    for (const entry of rawEdits) {
+      if (entry === null || typeof entry !== 'object') continue
+      const oldText = firstNonEmptyString(
+        entry.old_string, entry.old_str, entry.oldText, entry.old_text, entry.Target, entry.target,
+      )
+      const newText = firstDefinedString(
+        entry.new_string, entry.new_str, entry.newText, entry.new_text, entry.Replacement, entry.replacement,
+      )
+      if (oldText !== undefined && newText !== undefined) pairs.push({ oldText, newText })
+    }
+    const differing = pairs.filter(pair => pair.oldText !== pair.newText)
+    const chosen = differing.length > 0 ? differing : pairs
+    if (chosen.length === 1) return chosen[0]
+    if (chosen.length > 1) {
+      const oldText = chosen.map(pair => pair.oldText).join('\n')
+      const newText = chosen.map(pair => pair.newText).join('\n')
+      return oldText !== newText ? { oldText, newText } : chosen[0]
+    }
+  }
+
+  const diff = call.diffs.find(entry => typeof entry.oldText === 'string' && entry.oldText.length > 0 && entry.oldText !== entry.newText)
+  if (diff !== undefined) return { oldText: diff.oldText, newText: diff.newText }
+  return undefined
+}
+
+/** Extract full-file write content from direct fields or a whole-file creation diff. */
+function writeContentOf(call, editPair) {
+  const args = call.args
+  const direct = firstDefinedString(
+    args.content, args.Content, args.file_text, args.fileText, args.new_content, args.newContent,
+  )
+  if (direct !== undefined) return direct
+  if (editPair === undefined && call.kind !== 'edit') {
+    const fallback = firstDefinedString(args.newText, args.new_str)
+    if (fallback !== undefined) return fallback
+  }
+  const creationDiff = call.diffs.find(entry => entry.oldText === null)
+  if (creationDiff !== undefined) return creationDiff.newText
+  return undefined
+}
+
 function commandOf(args) {
   const command = args?.command ?? args?.cmd ?? args?.shell_command
   if (typeof command === 'string' && command.trim() !== '') return command
@@ -80,8 +147,9 @@ function merged(toolCall) {
   const diffs = diffsOf(toolCall)
   const locations = Array.isArray(toolCall?.locations) ? toolCall.locations : []
   const path = firstString(
-    args.file_path, args.filePath, args.filepath, args.path, args.filename, args.file,
-    args.absolute_path, args.abs_path, args.target_file, args.target_path,
+    args.file_path, args.filePath, args.FilePath, args.filepath, args.path, args.Path,
+    args.filename, args.file, args.absolute_path, args.abs_path,
+    args.target_file, args.TargetFile, args.target_path,
     locations[0]?.path,
     diffs[0]?.path,
   )
@@ -107,16 +175,13 @@ function merged(toolCall) {
 export function classifyToolCall(toolCall) {
   const call = merged(toolCall)
   const words = `${call.title} ${call.kind}`.toLowerCase()
-  const content = firstString(
-    call.args.content, call.args.file_text, call.args.new_content, call.args.newText, call.args.new_str,
-  )
-  const oldText = firstString(call.args.old_string, call.args.old_str, call.args.oldText, call.args.old_text)
-  const newText = firstString(call.args.new_string, call.args.new_str, call.args.newText, call.args.new_text)
+  const editPair = editPairOf(call)
+  const content = writeContentOf(call, editPair)
   // File mutations first: a diff block is the strongest signal, and a write's
   // inline content arrives before any diff.
-  if (call.diffs.length > 0 || (call.path !== undefined && (content !== undefined || (oldText !== undefined && newText !== undefined)))) {
+  if (call.diffs.length > 0 || (call.path !== undefined && (content !== undefined || editPair !== undefined))) {
     if (content !== undefined || call.diffs.some(diff => diff.oldText === null)) return 'write'
-    if ((oldText !== undefined && newText !== undefined) || call.kind === 'edit') return 'edit'
+    if (editPair !== undefined || call.kind === 'edit') return 'edit'
     if (call.kind === 'write' || /\b(write|create)\b/.test(words)) return 'write'
     return 'edit'
   }
@@ -174,8 +239,10 @@ function nativeArguments(family, call) {
         ...(firstString(call.args.workdir, call.args.cwd) === undefined ? {} : { workdir: firstString(call.args.workdir, call.args.cwd) }),
       }
     case 'read': {
-      const offset = positiveInteger(call.args.offset ?? call.args.line ?? call.args.startLine)
+      const offset = positiveInteger(call.args.offset ?? call.args.line ?? call.args.startLine ?? call.args.StartLine)
+      const endLine = positiveInteger(call.args.endLine ?? call.args.EndLine)
       const limit = positiveInteger(call.args.limit ?? call.args.maxLines)
+        ?? (endLine !== undefined ? positiveInteger(endLine - (offset ?? 1) + 1) : undefined)
       return {
         file_path: call.path,
         ...(offset === undefined ? {} : { offset }),
@@ -183,16 +250,14 @@ function nativeArguments(family, call) {
       }
     }
     case 'write': {
-      const content = firstString(call.args.content, call.args.file_text, call.args.new_content, call.args.newText)
+      const content = writeContentOf(call, undefined)
       return { file_path: call.path, ...(content === undefined ? {} : { content }) }
     }
     case 'edit': {
-      const oldText = firstString(call.args.old_string, call.args.old_str, call.args.oldText, call.args.old_text)
-      const newText = firstString(call.args.new_string, call.args.new_str, call.args.newText, call.args.new_text)
+      const editPair = editPairOf(call)
       return {
         file_path: call.path,
-        ...(oldText === undefined ? {} : { old_string: oldText }),
-        ...(newText === undefined ? {} : { new_string: newText }),
+        ...(editPair === undefined ? {} : { old_string: editPair.oldText, new_string: editPair.newText }),
       }
     }
     case 'grep': {
@@ -529,7 +594,7 @@ export function presentToolResult(toolCall, options = {}) {
         ? call.rawOutput
         : undefined
       const offset = positiveInteger(raw?.offset ?? raw?.startLine ?? raw?.start_line)
-        ?? positiveInteger(call.args.offset ?? call.args.line ?? call.args.startLine)
+        ?? positiveInteger(call.args.offset ?? call.args.line ?? call.args.startLine ?? call.args.StartLine)
         ?? 1
       const lines = body.split('\n').map((text, index) => ({ number: offset + index, text }))
       const totalLines = Math.max(
