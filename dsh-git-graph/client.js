@@ -3016,6 +3016,9 @@ window.__ModuleLoader__.load({
       const toastTimer = useRef(null)
 
       const requestSeq = useRef(0)
+      const discoverSeq = useRef(0)
+      const activeRepoRef = useRef(activeRepo)
+      activeRepoRef.current = activeRepo
 
       const showToast = useCallback((kind, text) => {
         if (toastTimer.current) clearTimeout(toastTimer.current)
@@ -3088,32 +3091,56 @@ window.__ModuleLoader__.load({
         }
       }, [cwd, prefs.order, prefs.showRemoteBranches, prefs.showStashes, prefs.showTags, selectedBranches])
 
-      // Discover repos when session cwd changes (setting activeRepo triggers loadGraph once)
+      // Discover repos when session cwd changes or on manual refresh
       const discoverReposForCwd = useCallback(async (preferredRepo = null) => {
         if (!cwd) return
+        const seq = discoverSeq.current + 1
+        discoverSeq.current = seq
         setLoading(true)
         setError(null)
-        setNotRepo(false)
         try {
           const info = await api({ op: 'discover', cwd })
-          setRepos(info.repos || [])
-          const target = preferredRepo && info.repos.some(r => r.path === preferredRepo)
-            ? preferredRepo
+          if (seq !== discoverSeq.current) return
+          const nextRepos = Array.isArray(info.repos) ? info.repos : []
+          setRepos(nextRepos)
+          const desired = preferredRepo ?? activeRepoRef.current
+          const target = desired && nextRepos.some(r => r.path === desired)
+            ? desired
             : info.primaryRepo
           if (!target) {
+            activeRepoRef.current = null
+            loadedQueryKeyRef.current = null
             setActiveRepo(null)
             setNotRepo(true)
             setGraph(null)
+            setSelectedBranches([])
+            setDetailMode(null)
+            setSelectedHash(null)
+            setCompareAnchor(null)
+            setCommitDetails(null)
+            setCompareData(null)
             setLoading(false)
             setCwdSummary(cwd, null)
             return
           }
-          setActiveRepo(prev => {
-            // If activeRepo stayed identical (e.g. re-discover after initRepo), load explicitly.
-            if (prev === target) void loadGraph(target, { append: false })
-            return target
-          })
+          setNotRepo(false)
+          if (activeRepoRef.current === target) {
+            await loadGraph(target, { append: false })
+            return
+          }
+          if (activeRepoRef.current !== null) {
+            setSelectedBranches([])
+            setDetailMode(null)
+            setSelectedHash(null)
+            setCompareAnchor(null)
+            setCommitDetails(null)
+            setCompareData(null)
+          }
+          loadedQueryKeyRef.current = null
+          activeRepoRef.current = target
+          setActiveRepo(target)
         } catch (err) {
+          if (seq !== discoverSeq.current) return
           setError(err instanceof Error ? err.message : String(err))
           setLoading(false)
         }
@@ -3122,10 +3149,12 @@ window.__ModuleLoader__.load({
       // Hydrate from cache or discover repos when session cwd changes (never resets on tab switch)
       useEffect(() => {
         if (cacheKey && hydratedCacheKeyRef.current === cacheKey) return
+        discoverSeq.current += 1
         const cached = cacheKey ? graphViewCache.get(cacheKey) : null
         hydratedCacheKeyRef.current = cacheKey || null
         if (cached) {
           loadedQueryKeyRef.current = cached.queryKey ?? null
+          activeRepoRef.current = cached.activeRepo ?? null
           setRepos(cached.repos ?? [])
           setActiveRepo(cached.activeRepo ?? null)
           setNotRepo(cached.notRepo === true)
@@ -3141,6 +3170,7 @@ window.__ModuleLoader__.load({
           return
         }
         loadedQueryKeyRef.current = null
+        activeRepoRef.current = null
         setSelectedBranches([])
         setActiveRepo(null)
         setNotRepo(false)
@@ -3182,9 +3212,8 @@ window.__ModuleLoader__.load({
 
       const refreshCurrent = useCallback(() => {
         invalidateWorkingDiffs({ repoPath: activeRepo })
-        if (activeRepo) void loadGraph(activeRepo, { append: false })
-        else void discoverReposForCwd()
-      }, [activeRepo, discoverReposForCwd, loadGraph])
+        void discoverReposForCwd()
+      }, [activeRepo, discoverReposForCwd])
 
       // Bind DSH right-sidebar refresh shortcut command (manual refresh only)
       useEffect(() => {
@@ -3887,12 +3916,19 @@ window.__ModuleLoader__.load({
             h(GitGraphIcon, { size: 30 }),
             h('strong', { className: 'gg_state_title' }, t('state.notRepoTitle')),
             h('p', { className: 'gg_state_hint' }, fill(t('state.notRepoHint'), { cwd })),
-            h('button', {
-              type: 'button',
-              className: 'gg_btn gg_btn_primary',
-              disabled: actionBusy,
-              onClick: () => void runAction('initRepo', {}, t('state.initRepo')),
-            }, t('state.initRepo'))))
+            h('div', { className: 'gg_state_actions' },
+              h('button', {
+                type: 'button',
+                className: 'gg_btn gg_btn_primary',
+                disabled: actionBusy || loading,
+                onClick: () => void runAction('initRepo', {}, t('state.initRepo')),
+              }, t('state.initRepo')),
+              h('button', {
+                type: 'button',
+                className: 'gg_btn',
+                disabled: loading || actionBusy,
+                onClick: refreshCurrent,
+              }, h(Icon, { name: 'refresh', size: 13 }), t('common.refresh')))))
       }
 
       const status = graph?.status
@@ -3917,11 +3953,14 @@ window.__ModuleLoader__.load({
                   value: activeRepo || '',
                   onChange: (e) => {
                     const next = e.target.value
+                    activeRepoRef.current = next
                     setActiveRepo(next)
                     setSelectedBranches([])
                     setDetailMode(null)
                     setSelectedHash(null)
                     setCompareAnchor(null)
+                    setCommitDetails(null)
+                    setCompareData(null)
                   },
                 }, repos.map(r => h('option', { key: r.path, value: r.path }, r.relative === '.' ? r.name : `${r.name} (${r.relative})`))))
               : h('span', { className: 'gg_repo_chip', title: activeRepo || cwd },
@@ -5771,6 +5810,7 @@ window.__ModuleLoader__.load({
 }
 .gg_state_title { margin: 0; font-size: 13.5px; color: var(--dsw-alias-label-primary); }
 .gg_state_hint { margin: 0; max-width: 420px; font-size: 12px; line-height: 1.5; word-break: break-word; }
+.gg_state_actions { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center; }
 .gg_empty_sm { padding: 18px 10px; text-align: center; color: var(--dsw-alias-label-secondary); font-size: 12px; }
 .gg_spinner {
   width: 16px;

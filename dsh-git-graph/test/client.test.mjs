@@ -1278,4 +1278,262 @@ describe('Client Git Graph plugin', () => {
       globalThis.fetch = prevFetch
     }
   })
+
+  it('re-discovers newly added or removed sub-repositories on Refresh while preserving active repo selection', async () => {
+    let hookStates = []
+    let hookIndex = 0
+    let pendingEffects = []
+    const depsChanged = (a, b) => !a || !b || a.length !== b.length || b.some((d, i) => d !== a[i])
+
+    const statefulReact = {
+      Component: ComponentShim,
+      Fragment: FragmentShim,
+      createElement: ReactShim.createElement,
+      useState(initial) {
+        const states = hookStates
+        const idx = hookIndex++
+        if (!(idx in states)) states[idx] = typeof initial === 'function' ? initial() : initial
+        return [states[idx], next => { states[idx] = typeof next === 'function' ? next(states[idx]) : next }]
+      },
+      useMemo(factory, deps) {
+        const states = hookStates
+        const idx = hookIndex++
+        const prev = states[idx]
+        if (!prev || depsChanged(prev.deps, deps)) states[idx] = { deps, value: factory() }
+        return states[idx].value
+      },
+      useCallback(fn, deps) {
+        const states = hookStates
+        const idx = hookIndex++
+        const prev = states[idx]
+        if (!prev || depsChanged(prev.deps, deps)) states[idx] = { deps, value: fn }
+        return states[idx].value
+      },
+      useRef(initial) {
+        const states = hookStates
+        const idx = hookIndex++
+        if (!(idx in states)) states[idx] = { current: initial }
+        return states[idx]
+      },
+      useEffect(fn, deps) {
+        const states = hookStates
+        const idx = hookIndex++
+        const prev = states[idx]
+        if (!prev || depsChanged(prev.deps, deps)) {
+          const prevCleanup = prev?.cleanup
+          const entry = { deps, cleanup: null }
+          states[idx] = entry
+          pendingEffects.push(() => {
+            if (typeof prevCleanup === 'function') prevCleanup()
+            const cleanup = fn()
+            entry.cleanup = typeof cleanup === 'function' ? cleanup : null
+          })
+        }
+      },
+      useSyncExternalStore(_sub, getSnap) {
+        return getSnap()
+      },
+    }
+
+    const repoEntry = name => ({ path: `/multi/${name}`, name, relative: name, isPrimary: false })
+    let discoveredRepos = [repoEntry('repo-a')]
+    let emptyWsRepos = []
+    const fetchLog = []
+    const prevFetch = globalThis.fetch
+
+    const makeGraphFor = (repoPath) => {
+      const name = repoPath.split('/').pop()
+      return {
+        repoPath,
+        repoName: name,
+        status: {
+          headOid: '1111222233334444555566667777888899990000',
+          headBranch: 'main',
+          detached: false,
+          unborn: false,
+          upstream: null,
+          ahead: 0,
+          behind: 0,
+          operation: null,
+          staged: [],
+          unstaged: [],
+          untracked: [],
+          conflicts: [],
+          totalChanges: 0,
+        },
+        branches: [{ name: 'main', hash: '1111222233334444555566667777888899990000', current: true, upstream: null }],
+        remoteBranches: [],
+        tags: [],
+        remotes: [],
+        stashes: [],
+        commits: [{
+          hash: '1111222233334444555566667777888899990000',
+          shortHash: '1111222',
+          parents: [],
+          author: 'Alice',
+          authorEmail: 'alice@example.com',
+          authorDate: 1700000000,
+          committer: 'Alice',
+          committerEmail: 'alice@example.com',
+          date: 1700000000,
+          subject: `Commit in ${name}`,
+          isStash: false,
+          refs: [{ type: 'head', name: 'main', current: true, upstream: null }],
+        }],
+        hasMore: false,
+        skip: 0,
+        limit: 200,
+        order: 'date',
+      }
+    }
+
+    globalThis.fetch = async (_url, init) => {
+      const req = JSON.parse(init.body)
+      fetchLog.push(req)
+      let value
+      if (req.op === 'discover') {
+        const list = req.cwd === '/empty-ws' ? emptyWsRepos : discoveredRepos
+        value = {
+          sessionCwd: req.cwd,
+          primaryRepo: list[0]?.path ?? null,
+          repos: list.map((r, i) => ({ ...r, isPrimary: i === 0 })),
+        }
+      } else if (req.op === 'graph') {
+        value = makeGraphFor(req.repoPath)
+      } else {
+        value = { output: 'ok' }
+      }
+      return { ok: true, status: 200, async json() { return { ok: true, value } } }
+    }
+
+    try {
+      const pluginInst = captured.factory((spec) => {
+        if (spec === 'react') return statefulReact
+        throw new Error(`Unexpected require(${spec})`)
+      })
+      const env = fakeCtx()
+      pluginInst.apply(env.ctx)
+      const bodyComp = env.registrations.find(r => r.options.name === 'sidebar.right.pane.tab' && r.options.key === '@local/dsh-git-graph').component
+
+      const makeMount = (RootComp, rootNames) => {
+        const instanceStates = []
+        const render = (props) => {
+          hookStates = instanceStates
+          hookIndex = 0
+          pendingEffects = []
+          const root = RootComp(props)
+          const expand = (el) => {
+            if (!el || typeof el !== 'object') return el
+            if (Array.isArray(el)) return el.map(expand)
+            if (typeof el.type === 'function') {
+              if (el.type.prototype?.render) return expand(new el.type(el.props).render())
+              const isRoot = rootNames.has(el.type.name)
+              if (!isRoot) {
+                const prevS = hookStates; const prevI = hookIndex; const prevP = pendingEffects
+                hookStates = []; hookIndex = 0; pendingEffects = []
+                const out = expand(el.type(el.props))
+                hookStates = prevS; hookIndex = prevI; pendingEffects = prevP
+                return out
+              }
+              return expand(el.type(el.props))
+            }
+            return el.props?.children !== undefined ? { ...el, props: { ...el.props, children: expand(el.props.children) } } : el
+          }
+          const tree = expand(root)
+          const todo = [...pendingEffects]
+          pendingEffects = []
+          for (const fn of todo) fn()
+          return tree
+        }
+        const unmount = () => {
+          for (const entry of instanceStates) {
+            if (entry && typeof entry.cleanup === 'function') entry.cleanup()
+          }
+        }
+        return { render, unmount }
+      }
+
+      const propsFor = cwd => ({
+        t: translate,
+        sessionId: 's-multi',
+        useSessions: sel => sel({ byId: { 's-multi': { cwd } }, projectionsBySession: {} }),
+        useTabInfo: () => ({ tab: { actions: { bindCommands: () => () => {}, openResource: () => {} } } }),
+      })
+
+      // 1. Mount workspace with 1 sub-repo -> renders chip, not <select>
+      const mount = makeMount(bodyComp, new Set(['GitGraphWorkspace', 'GitGraphTabBody']))
+      mount.render(propsFor('/multi'))
+      await new Promise(r => setTimeout(r, 15))
+      mount.render(propsFor('/multi'))
+      await new Promise(r => setTimeout(r, 15))
+      const tree1 = mount.render(propsFor('/multi'))
+      assert.equal(byClass(tree1, 'gg_repo_sel').length, 0, 'single repo renders chip without select')
+      assert.equal(byClass(tree1, 'gg_subj')[0].props.children, 'Commit in repo-a')
+
+      // 2. Add a 2nd independent git sub-repo -> click Refresh -> dropdown appears with both repos!
+      discoveredRepos = [repoEntry('repo-a'), repoEntry('repo-b')]
+      const refreshBtn1 = byClass(tree1, 'gg_iconbtn').find(b => b.props.title === 'common.refresh')
+      refreshBtn1.props.onClick()
+      await new Promise(r => setTimeout(r, 15))
+      const tree2 = mount.render(propsFor('/multi'))
+      const sel2 = byClass(tree2, 'gg_repo_sel')[0]
+      assert.ok(sel2, 'repo selector dropdown appears after Refresh detects 2nd repo')
+      assert.deepEqual(sel2.props.children.map(o => o.props.value), ['/multi/repo-a', '/multi/repo-b'])
+      assert.equal(sel2.props.value, '/multi/repo-a', 'stays on repo-a after refresh')
+
+      // 3. Switch to repo-b -> add 3rd repo-c -> click Refresh -> stays on repo-b and lists repo-c!
+      sel2.props.onChange({ target: { value: '/multi/repo-b' } })
+      mount.render(propsFor('/multi'))
+      await new Promise(r => setTimeout(r, 15))
+      const treeOnB = mount.render(propsFor('/multi'))
+      assert.equal(byClass(treeOnB, 'gg_repo_sel')[0].props.value, '/multi/repo-b')
+      assert.equal(byClass(treeOnB, 'gg_subj')[0].props.children, 'Commit in repo-b')
+
+      discoveredRepos = [repoEntry('repo-a'), repoEntry('repo-b'), repoEntry('repo-c')]
+      const refreshBtn2 = byClass(treeOnB, 'gg_iconbtn').find(b => b.props.title === 'common.refresh')
+      refreshBtn2.props.onClick()
+      await new Promise(r => setTimeout(r, 15))
+      const tree3 = mount.render(propsFor('/multi'))
+      const sel3 = byClass(tree3, 'gg_repo_sel')[0]
+      assert.deepEqual(sel3.props.children.map(o => o.props.value), ['/multi/repo-a', '/multi/repo-b', '/multi/repo-c'])
+      assert.equal(sel3.props.value, '/multi/repo-b', 'preserves active repo-b when repo-c is added')
+
+      // 4. Remove currently active repo-b -> click Refresh -> falls back cleanly to repo-a!
+      discoveredRepos = [repoEntry('repo-a'), repoEntry('repo-c')]
+      const refreshBtn3 = byClass(tree3, 'gg_iconbtn').find(b => b.props.title === 'common.refresh')
+      refreshBtn3.props.onClick()
+      await new Promise(r => setTimeout(r, 15))
+      mount.render(propsFor('/multi'))
+      await new Promise(r => setTimeout(r, 15))
+      const tree4 = mount.render(propsFor('/multi'))
+      const sel4 = byClass(tree4, 'gg_repo_sel')[0]
+      assert.deepEqual(sel4.props.children.map(o => o.props.value), ['/multi/repo-a', '/multi/repo-c'])
+      assert.equal(sel4.props.value, '/multi/repo-a', 'falls back to primary repo when active repo is removed')
+      assert.equal(byClass(tree4, 'gg_subj')[0].props.children, 'Commit in repo-a')
+
+      mount.unmount()
+
+      // 5. Empty workspace (notRepo) -> add sub-repo -> click Refresh button on notRepo screen -> loads new repo!
+      const emptyMount = makeMount(bodyComp, new Set(['GitGraphWorkspace', 'GitGraphTabBody']))
+      emptyMount.render(propsFor('/empty-ws'))
+      await new Promise(r => setTimeout(r, 15))
+      const emptyTree = emptyMount.render(propsFor('/empty-ws'))
+      assert.equal(byClass(emptyTree, 'gg_state_title')[0].props.children, 'state.notRepoTitle')
+      const notRepoRefreshBtn = byClass(emptyTree, 'gg_btn').find(b => Array.isArray(b.props.children) && b.props.children.includes('common.refresh'))
+      assert.ok(notRepoRefreshBtn, 'Refresh button rendered on notRepo empty state')
+
+      emptyWsRepos = [{ path: '/empty-ws/fresh-repo', name: 'fresh-repo', relative: 'fresh-repo', isPrimary: true }]
+      notRepoRefreshBtn.props.onClick()
+      await new Promise(r => setTimeout(r, 15))
+      emptyMount.render(propsFor('/empty-ws'))
+      await new Promise(r => setTimeout(r, 15))
+      const loadedEmptyWs = emptyMount.render(propsFor('/empty-ws'))
+      assert.equal(byClass(loadedEmptyWs, 'gg_subj')[0].props.children, 'Commit in fresh-repo')
+
+      emptyMount.unmount()
+      for (const effect of env.effects) effect.dispose()
+    } finally {
+      globalThis.fetch = prevFetch
+    }
+  })
 })

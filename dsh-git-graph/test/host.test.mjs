@@ -124,6 +124,34 @@ describe('Host Git Graph API', () => {
     const nonRes = await dispatch({ op: 'discover', cwd: nonRepoDir })
     assert.equal(nonRes.primaryRepo, null)
     assert.equal(nonRes.repos.length, 0)
+
+    // Plain parent directory containing multiple independent git sub-repos, then adding a new one
+    const multiDir = path.join(rootTmp, 'multi-projects')
+    const projA = path.join(multiDir, 'proj-a')
+    const projB = path.join(multiDir, 'proj-b')
+    await fsp.mkdir(projA, { recursive: true })
+    git(projA, 'init', '-b', 'main')
+    git(projA, 'config', 'user.name', 'Test Author')
+    git(projA, 'config', 'user.email', 'author@example.com')
+    await fsp.writeFile(path.join(projA, 'a.txt'), 'a\n')
+    git(projA, 'add', '.')
+    git(projA, 'commit', '-m', 'Init proj-a')
+
+    const d1 = await dispatch({ op: 'discover', cwd: multiDir })
+    assert.deepEqual(d1.repos.map(r => r.name), ['proj-a'])
+
+    await fsp.mkdir(projB, { recursive: true })
+    git(projB, 'init', '-b', 'main')
+    git(projB, 'config', 'user.name', 'Test Author')
+    git(projB, 'config', 'user.email', 'author@example.com')
+    await fsp.writeFile(path.join(projB, 'b.txt'), 'b\n')
+    git(projB, 'add', '.')
+    git(projB, 'commit', '-m', 'Init proj-b')
+
+    const d2 = await dispatch({ op: 'discover', cwd: multiDir })
+    assert.deepEqual(d2.repos.map(r => r.name), ['proj-a', 'proj-b'])
+    const gB = await dispatch({ op: 'graph', cwd: multiDir, repoPath: d2.repos[1].path })
+    assert.equal(gB.commits[0].subject, 'Init proj-b')
   })
 
   it('enforces workspace scope and rejects unsafe refs/hashes', async () => {
