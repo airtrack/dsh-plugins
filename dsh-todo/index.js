@@ -747,11 +747,10 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   /**
-   * Build the session aggregation: per-cwd session count, newest session
-   * instant, whether any session in that directory is live, and the last cwd
-   * seen for each session id (used to map session cwd spellings onto the
-   * canonical workspace path).
-   * @returns {Promise<{byKey: Map<string, object>, sessionCwd: Map<string, string>}>} the aggregation.
+   * Build the session aggregation: every live or persisted session by id,
+   * per-canonical-cwd session lists, and the raw cwd seen for each session id
+   * (used to map session cwd spellings onto the canonical workspace path).
+   * @returns {Promise<{byId: Map<string, object>, byKey: Map<string, Array<{id: string, info: object}>>, sessionCwd: Map<string, string>}>} the aggregation.
    */
   async function readActivity() {
     const sessionsById = new Map()
@@ -779,18 +778,20 @@ export function apply(ctx, rawConfig = {}) {
     for (const [id, info] of sessionsById) {
       if (typeof info.cwd !== 'string' || info.cwd === '') continue
       sessionCwd.set(id, info.cwd)
-      const bucket = byKey.get(info.cwd) ?? { count: 0, latest: 0, live: false }
-      bucket.count += 1
-      bucket.latest = Math.max(bucket.latest, info.createdAt ?? 0)
-      bucket.live = bucket.live || info.live === true
-      byKey.set(info.cwd, bucket)
+      const key = isAbsolutePath(info.cwd) ? canonicalKey(info.cwd) : info.cwd
+      let entries = byKey.get(key)
+      if (entries === undefined) {
+        entries = []
+        byKey.set(key, entries)
+      }
+      entries.push({ id, info })
     }
-    return { byKey, sessionCwd }
+    return { byId: sessionsById, byKey, sessionCwd }
   }
 
   /**
    * The aggregation, rebuilt at most once per `activityCacheMs`.
-   * @returns {Promise<{byKey: Map<string, object>, sessionCwd: Map<string, string>}>} the aggregation.
+   * @returns {Promise<{byId: Map<string, object>, byKey: Map<string, Array<{id: string, info: object}>>, sessionCwd: Map<string, string>}>} the aggregation.
    */
   function collectActivity() {
     if (activityCache !== null && Date.now() < activityCache.expiresAt) {
@@ -809,19 +810,99 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   /**
-   * Registered workspaces; an absent registry yields none.
-   * @returns {object[]} workspace records.
+   * Resolve one workspace entry's main directory and environment update time.
+   * DSH 0.4 moved directories off `Workspace.path` into the owned environment
+   * (`workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)`);
+   * fall back to `entry.path` for older hosts and test doubles.
+   * @param {object} registry - `workspaceRegistry` service.
+   * @param {unknown} entry - one item from `workspaceRegistry.list()`.
+   * @returns {{workspace: object, path: string, envUpdatedAt?: number} | null} resolved entry.
+   */
+  function resolveWorkspaceEntry(registry, entry) {
+    if (!isPlainObject(entry)) return null
+    let directory
+    let envUpdatedAt
+    const envId = entry.defaultEnvironmentId
+    const environments = registry.environments
+    if (typeof envId === 'string' && envId !== '' && environments !== undefined) {
+      if (typeof environments.mainDirectory === 'function') {
+        try {
+          directory = environments.mainDirectory(envId)
+        } catch (error) {
+          ctx.logger?.debug?.(`todo: could not read mainDirectory for workspace ${entry.id ?? ''}`, error)
+        }
+      }
+      if (typeof environments.get === 'function') {
+        try {
+          const environment = environments.get(envId)
+          envUpdatedAt = toMillis(environment?.updatedAt)
+          if ((typeof directory !== 'string' || directory === '')
+            && Array.isArray(environment?.resources)
+            && typeof environment.resources[0]?.path === 'string') {
+            directory = environment.resources[0].path
+          }
+        } catch (error) {
+          ctx.logger?.debug?.(`todo: could not read environment for workspace ${entry.id ?? ''}`, error)
+        }
+      }
+    }
+    if ((typeof directory !== 'string' || directory === '') && typeof entry.path === 'string') {
+      directory = entry.path
+    }
+    if (typeof directory !== 'string' || !isAbsolutePath(directory)) return null
+    return { workspace: entry, path: directory, envUpdatedAt }
+  }
+
+  /**
+   * Registered workspaces with resolved main directories; an absent registry yields none.
+   * @returns {Array<{workspace: object, path: string, envUpdatedAt?: number}>} resolved workspace records.
    */
   function readWorkspaces() {
     const registry = ctx.get('workspaceRegistry')
     if (registry === undefined || typeof registry.list !== 'function') return []
     try {
       const list = registry.list()
-      return Array.isArray(list) ? list.filter(entry => isPlainObject(entry) && typeof entry.path === 'string') : []
+      if (!Array.isArray(list)) return []
+      const resolved = []
+      for (const entry of list) {
+        const item = resolveWorkspaceEntry(registry, entry)
+        if (item !== null) resolved.push(item)
+      }
+      return resolved
     } catch (error) {
       ctx.logger?.debug?.('todo: workspaceRegistry.list failed; only stored workspaces are listed', error)
       return []
     }
+  }
+
+  /**
+   * Summarize session activity for one group by combining the workspace's
+   * accounted sessions with any unaccounted sessions whose cwd matches `key`.
+   * @param {object} activity - result of `readActivity()`.
+   * @param {string} key - canonical workspace directory path.
+   * @param {readonly string[]} sessionIds - sessions accounted by this workspace.
+   * @param {ReadonlySet<string>} accounted - sessions accounted by any registered workspace.
+   * @returns {{count: number, latest: number, live: boolean}} aggregated bucket.
+   */
+  function summarizeBucket(activity, key, sessionIds, accounted) {
+    const seen = new Set()
+    let latest = 0
+    let live = false
+    for (const sessionId of sessionIds) {
+      if (typeof sessionId !== 'string' || sessionId === '' || seen.has(sessionId)) continue
+      const info = activity.byId.get(sessionId)
+      if (info === undefined) continue
+      seen.add(sessionId)
+      latest = Math.max(latest, info.createdAt ?? 0)
+      live = live || info.live === true
+    }
+    for (const { id, info } of activity.byKey.get(key) ?? []) {
+      if (seen.has(id) || accounted.has(id)) continue
+      seen.add(id)
+      latest = Math.max(latest, info.createdAt ?? 0)
+      live = live || info.live === true
+    }
+    return { count: seen.size, latest, live }
   }
 
   /**
@@ -830,11 +911,15 @@ export function apply(ctx, rawConfig = {}) {
    * @returns {object} the public group.
    */
   function buildGroup(input) {
-    const { key, stored, workspace, bucket } = input
+    const { key, stored, workspace, envUpdatedAt, extraUpdatedAt, sessionIds: mergedSessionIds, bucket } = input
     const registered = workspace !== undefined
     const workspaceCreatedAt = toMillis(workspace?.createdAt)
-    const workspaceUpdatedAt = toMillis(workspace?.updatedAt)
-    const sessionIds = Array.isArray(workspace?.sessionIds) ? workspace.sessionIds : []
+    const workspaceUpdatedAt = Math.max(
+      toMillis(workspace?.updatedAt) ?? 0,
+      envUpdatedAt ?? 0,
+      extraUpdatedAt ?? 0,
+    )
+    const sessionIds = mergedSessionIds ?? (Array.isArray(workspace?.sessionIds) ? workspace.sessionIds : [])
     const pending = stored === undefined ? 0 : stored.todos.reduce((total, todo) => total + (todo.done ? 0 : 1), 0)
     const total = stored === undefined ? 0 : stored.todos.length
     const lastTodoAt = stored === undefined ? 0 : stored.updatedAt
@@ -859,7 +944,7 @@ export function apply(ctx, rawConfig = {}) {
       live: bucket?.live === true,
       // Todo edits never move `activeAt`; they only feed `lastTodoAt`.
       activeAt: registered
-        ? Math.max(workspaceUpdatedAt ?? 0, bucket?.latest ?? 0)
+        ? Math.max(workspaceUpdatedAt, bucket?.latest ?? 0)
         : lastTodoAt,
       todos: stored === undefined ? [] : sortTodos(stored.todos),
     }
@@ -874,13 +959,46 @@ export function apply(ctx, rawConfig = {}) {
     const [activity, current] = await Promise.all([collectActivity(), currentDocument()])
     const groupsByKey = new Map()
     const aliases = Object.create(null)
+    const workspacesByKey = new Map()
+    const accounted = new Set()
 
-    for (const workspace of readWorkspaces()) {
-      if (typeof workspace.path !== 'string' || !isAbsolutePath(workspace.path)) continue
-      const key = canonicalKey(workspace.path)
+    for (const entry of readWorkspaces()) {
+      const key = canonicalKey(entry.path)
+      const sessionIds = Array.isArray(entry.workspace.sessionIds)
+        ? entry.workspace.sessionIds.filter(id => typeof id === 'string' && id !== '')
+        : []
+      for (const sessionId of sessionIds) accounted.add(sessionId)
+      const existing = workspacesByKey.get(key)
+      if (existing === undefined) {
+        workspacesByKey.set(key, {
+          workspace: entry.workspace,
+          envUpdatedAt: entry.envUpdatedAt,
+          extraUpdatedAt: 0,
+          sessionIds: new Set(sessionIds),
+        })
+      } else {
+        // Several workspaces may share a main directory in DSH 0.4; keep the
+        // first in registry order (matching `resolveByPath`) and fold in any
+        // extra session activity/aliases for the shared directory key.
+        existing.envUpdatedAt = Math.max(existing.envUpdatedAt ?? 0, entry.envUpdatedAt ?? 0)
+        existing.extraUpdatedAt = Math.max(existing.extraUpdatedAt, toMillis(entry.workspace.updatedAt) ?? 0)
+        for (const sessionId of sessionIds) existing.sessionIds.add(sessionId)
+      }
+    }
+
+    for (const [key, entry] of workspacesByKey) {
+      const sessionIds = [...entry.sessionIds]
       const stored = current.groups[key]
-      groupsByKey.set(key, buildGroup({ key, stored, workspace, bucket: activity.byKey.get(key) }))
-      const sessionIds = Array.isArray(workspace.sessionIds) ? workspace.sessionIds : []
+      const bucket = summarizeBucket(activity, key, sessionIds, accounted)
+      groupsByKey.set(key, buildGroup({
+        key,
+        stored,
+        workspace: entry.workspace,
+        envUpdatedAt: entry.envUpdatedAt,
+        extraUpdatedAt: entry.extraUpdatedAt,
+        sessionIds,
+        bucket,
+      }))
       for (const sessionId of sessionIds) {
         const cwd = activity.sessionCwd.get(sessionId)
         if (typeof cwd === 'string' && cwd !== '' && cwd !== key) aliases[cwd] = key
@@ -889,7 +1007,8 @@ export function apply(ctx, rawConfig = {}) {
 
     for (const [key, stored] of Object.entries(current.groups)) {
       if (groupsByKey.has(key)) continue
-      groupsByKey.set(key, buildGroup({ key, stored, workspace: undefined, bucket: activity.byKey.get(key) }))
+      const bucket = summarizeBucket(activity, key, [], accounted)
+      groupsByKey.set(key, buildGroup({ key, stored, workspace: undefined, bucket }))
     }
 
     const ordered = [...groupsByKey.values()].sort(compareGroups)
