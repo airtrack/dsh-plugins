@@ -17,6 +17,9 @@
     "locale/*.json",
     "icon.svg"
   ],
+  "scripts": {
+    "test": "node test/host-check.mjs && node test/client-check.mjs"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

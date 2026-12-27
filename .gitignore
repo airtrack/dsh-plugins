@@ -1,6 +1,4 @@
 node_modules/
-notify-verify/
-todo-verify/
 .tmp/
 .DS_Store
 .env
