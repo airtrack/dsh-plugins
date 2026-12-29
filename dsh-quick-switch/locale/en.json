@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Quick switch sessions",
+    "description": "Opens a VS Code-style floating session switcher with Cmd+Shift+P / Ctrl+Shift+P. Lists recent sessions by default, filters instantly by title, workspace, path, or ID, supports Up/Down and Enter selection, and syncs the left sidebar to the chosen session."
+  }
+}

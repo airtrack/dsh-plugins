@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "快速切换会话",
+    "description": "通过 Cmd+Shift+P / Ctrl+Shift+P 调起类 VS Code 悬浮搜索弹窗。默认按最近使用展示会话列表，支持按标题、工作区、路径和 ID 即时模糊搜索，方向键上下选择、Enter 切换会话，并同步定位左侧会话列表。"
+  }
+}

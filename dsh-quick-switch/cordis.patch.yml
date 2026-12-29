@@ -1,0 +1,4 @@
+- insert:
+    - id: quick-switch
+      name: '@local/dsh-quick-switch'
+      config: {}
