@@ -104,7 +104,10 @@ function createReactHarness() {
       const idx = layoutEffectIdx++
       layoutEffects[idx] = { fn, deps, prev: layoutEffects[idx]?.deps, cleanup: layoutEffects[idx]?.cleanup }
     },
-    useSyncExternalStore(_subscribe, getSnapshot) {
+    useSyncExternalStore(subscribe, getSnapshot) {
+      // Exercise both callbacks unbound (matching React 19 strict invocation).
+      const unsub = subscribe(() => {})
+      if (typeof unsub === 'function') unsub()
       return getSnapshot()
     },
   }
@@ -173,20 +176,31 @@ function textContent(node) {
   return textContent(children)
 }
 
-function createFakeStore(initial) {
-  let value = initial
-  const listeners = new Set()
-  return {
-    getSnapshot: () => value,
-    subscribe: (fn) => {
-      listeners.add(fn)
-      return () => { listeners.delete(fn) }
-    },
-    set(next) {
-      value = next
-      for (const fn of [...listeners]) fn()
-    },
+class PrototypeObservable {
+  constructor(initial) {
+    this._value = initial
+    this._listeners = new Set()
   }
+
+  getSnapshot() {
+    return this._value
+  }
+
+  subscribe(listener) {
+    this._listeners.add(listener)
+    return () => {
+      this._listeners.delete(listener)
+    }
+  }
+
+  set(next) {
+    this._value = next
+    for (const fn of [...this._listeners]) fn()
+  }
+}
+
+function createFakeStore(initial) {
+  return new PrototypeObservable(initial)
 }
 
 // ---------------------------------------------------------------------------
@@ -502,6 +516,91 @@ await check('registers Cmd+Shift+P shortcut, shell.overlay slot, and cleans up o
   assert.equal(cmdDisposed, true)
   assert.equal(slotDisposed, true)
   for (const cleanup of effects) cleanup?.()
+})
+
+// ---------------------------------------------------------------------------
+// 2b. Prototype-method observables (ClientWorkspaceModel) and optional ctx.inject
+// ---------------------------------------------------------------------------
+await check('renders with class prototype-method observables and late-injected optional services without losing this', () => {
+  harness.reset()
+  const data = makeSampleData('s-cur')
+  const sessionsStore = new PrototypeObservable(data.sessions)
+  const workspacesStore = new PrototypeObservable(data.workspaces)
+  const statusStore = new PrototypeObservable(data.statuses)
+  const panelInfoStore = new PrototypeObservable({ activePanelId: null })
+  const catalogStore = new PrototypeObservable([{ id: 'quickSwitch.open', keys: ['⇧', '⌘', 'P'] }])
+
+  const deferredInjects = new Map()
+  const effects = []
+  let registeredSlot = null
+  let registeredCmd = null
+
+  const ctx = {
+    effect(fn) {
+      const cleanup = fn()
+      effects.push(cleanup)
+      return cleanup
+    },
+    inject(services, callback) {
+      deferredInjects.set(services[0], callback)
+    },
+    locale: {
+      register: () => () => {},
+      bind: () => key => key,
+    },
+    shortcuts: {
+      catalog: catalogStore,
+      register(cmd) {
+        registeredCmd = cmd
+        return () => {}
+      },
+    },
+    sessions: { list: sessionsStore },
+    workspaces: { list: workspacesStore },
+    uiWorkspace: { openSession() {} },
+    slots: {
+      inject(_name, factory) { return factory() },
+      register(opts, Component) {
+        registeredSlot = { opts, Component }
+        return () => {}
+      },
+    },
+    get() { return undefined },
+  }
+
+  plugin.apply(ctx)
+  const injected = registeredSlot.opts.inject()
+
+  // Closed render on boot must succeed even with class prototype observables and missing optional services.
+  const closedTree = harness.render(registeredSlot.Component, injected)
+  assert.equal(closedTree.props.open, false)
+
+  // Activate optional services after initial mount (simulating Cordis load order).
+  deferredInjects.get('uiSession:sessionStatus')?.({
+    effect: ctx.effect,
+    get: key => (key === 'uiSession:sessionStatus' ? statusStore : undefined),
+  })
+  deferredInjects.get('layout')?.({
+    effect: ctx.effect,
+    get: key => (key === 'layout' ? { panelInfo: panelInfoStore } : undefined),
+  })
+
+  registeredCmd.resolve({ modal: null }).run()
+  const openTree = harness.render(registeredSlot.Component, injected)
+  const options = findElements(openTree, el => el.props?.role === 'option')
+  assert.equal(options.length, 4)
+  assert.equal(options[1].props['aria-selected'], true)
+
+  // Stable fallback snapshots when optional sources are omitted entirely.
+  const minimalTree = harness.render(internals.QuickSwitchPalette, {
+    paletteStore: new PrototypeObservable({ open: false, openSeq: 0 }),
+    onSelectSession() {},
+    onClose() {},
+  })
+  assert.equal(minimalTree.props.open, false)
+
+  for (const cleanup of effects) cleanup?.()
+  harness.reset()
 })
 
 // ---------------------------------------------------------------------------

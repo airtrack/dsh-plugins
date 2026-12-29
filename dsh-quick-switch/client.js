@@ -109,7 +109,84 @@ window.__ModuleLoader__.load({
     const EMPTY_STATUS_MAP = new Map()
     const EMPTY_PANEL_INFO = Object.freeze({ activePanelId: null })
     const EMPTY_CATALOG = Object.freeze([])
+    const EMPTY_MRU = Object.freeze({})
+    const CLOSED_PALETTE = Object.freeze({ open: false, openSeq: 0 })
     const NOOP_SUBSCRIBE = () => () => {}
+
+    function useObservable(source, fallback) {
+      const subscribe = useCallback(
+        listener => (source && typeof source.subscribe === 'function' ? source.subscribe(listener) : () => {}),
+        [source],
+      )
+      const getSnapshot = useCallback(
+        () => (source && typeof source.getSnapshot === 'function' ? source.getSnapshot() : fallback),
+        [source, fallback],
+      )
+      return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+    }
+
+    function createOptionalServiceObservable(ctx, serviceName, selectSource, fallback) {
+      let current = fallback
+      const listeners = new Set()
+      const notify = () => {
+        for (const listener of [...listeners]) {
+          try {
+            listener()
+          } catch (error) {
+            console.warn('[quick-switch] store listener error:', error)
+          }
+        }
+      }
+
+      const attach = (scope, source) => {
+        if (!source || typeof source.subscribe !== 'function' || typeof source.getSnapshot !== 'function') {
+          return
+        }
+        const sync = () => {
+          const next = source.getSnapshot()
+          if (!Object.is(next, current)) {
+            current = next
+            notify()
+          }
+        }
+        const install = () => {
+          const off = source.subscribe(sync)
+          sync()
+          return () => {
+            off()
+            if (!Object.is(current, fallback)) {
+              current = fallback
+              notify()
+            }
+          }
+        }
+        if (scope && typeof scope.effect === 'function') {
+          scope.effect(install, `quick-switch: observe ${serviceName}`)
+        } else {
+          ctx.effect(install, `quick-switch: observe ${serviceName}`)
+        }
+      }
+
+      if (typeof ctx.inject === 'function') {
+        ctx.inject([serviceName], (scope) => {
+          attach(scope, selectSource(scope))
+        })
+      } else {
+        attach(ctx, selectSource(ctx))
+      }
+
+      return {
+        getSnapshot() {
+          return current
+        },
+        subscribe(listener) {
+          listeners.add(listener)
+          return () => {
+            listeners.delete(listener)
+          }
+        },
+      }
+    }
 
     // -----------------------------------------------------------------------
     // Tiny observable store (zero dependency on dsh-client-store internals)
@@ -1293,6 +1370,7 @@ window.__ModuleLoader__.load({
         paletteStore,
         sessionsSource,
         workspacesSource,
+        statusSource: directStatusSource,
         getStatusSource,
         panelInfoSource,
         shortcutsCatalogSource,
@@ -1304,42 +1382,14 @@ window.__ModuleLoader__.load({
       } = props
 
       const t = slotTranslate ?? fallbackTranslate
-      const palette = useSyncExternalStore(
-        paletteStore.subscribe,
-        paletteStore.getSnapshot,
-        paletteStore.getSnapshot,
-      )
-      const list = useSyncExternalStore(
-        sessionsSource?.subscribe ?? NOOP_SUBSCRIBE,
-        sessionsSource?.getSnapshot ?? (() => EMPTY_SESSIONS),
-        () => EMPTY_SESSIONS,
-      )
-      const workspaces = useSyncExternalStore(
-        workspacesSource?.subscribe ?? NOOP_SUBSCRIBE,
-        workspacesSource?.getSnapshot ?? (() => EMPTY_WORKSPACES),
-        () => EMPTY_WORKSPACES,
-      )
-      const statusSource = getStatusSource ? getStatusSource() : null
-      const statuses = useSyncExternalStore(
-        statusSource?.subscribe ?? NOOP_SUBSCRIBE,
-        statusSource?.getSnapshot ?? (() => EMPTY_STATUS_MAP),
-        () => EMPTY_STATUS_MAP,
-      )
-      const panelInfo = useSyncExternalStore(
-        panelInfoSource?.subscribe ?? NOOP_SUBSCRIBE,
-        panelInfoSource?.getSnapshot ?? (() => EMPTY_PANEL_INFO),
-        () => EMPTY_PANEL_INFO,
-      )
-      const shortcutCatalog = useSyncExternalStore(
-        shortcutsCatalogSource?.subscribe ?? NOOP_SUBSCRIBE,
-        shortcutsCatalogSource?.getSnapshot ?? (() => EMPTY_CATALOG),
-        () => EMPTY_CATALOG,
-      )
-      const mruMap = useSyncExternalStore(
-        mruSource?.subscribe ?? NOOP_SUBSCRIBE,
-        mruSource?.getSnapshot ?? (() => ({})),
-        () => ({}),
-      )
+      const palette = useObservable(paletteStore, CLOSED_PALETTE)
+      const list = useObservable(sessionsSource, EMPTY_SESSIONS)
+      const workspaces = useObservable(workspacesSource, EMPTY_WORKSPACES)
+      const statusSource = directStatusSource ?? (getStatusSource ? getStatusSource() : null)
+      const statuses = useObservable(statusSource, EMPTY_STATUS_MAP)
+      const panelInfo = useObservable(panelInfoSource, EMPTY_PANEL_INFO)
+      const shortcutCatalog = useObservable(shortcutsCatalogSource, EMPTY_CATALOG)
+      const mruMap = useObservable(mruSource, EMPTY_MRU)
 
       const [query, setQuery] = useState('')
       const [activeIndex, setActiveIndex] = useState(0)
@@ -1503,8 +1553,6 @@ window.__ModuleLoader__.load({
         ? `dsh-qs-opt-${clampedIndex}`
         : undefined
 
-      rowRefs.current.clear()
-
       return h(
         ModalComponent,
         {
@@ -1604,6 +1652,7 @@ window.__ModuleLoader__.load({
                     id: `dsh-qs-opt-${idx}`,
                     ref: el => {
                       if (el) rowRefs.current.set(idx, el)
+                      else rowRefs.current.delete(idx)
                     },
                     type: 'button',
                     role: 'option',
@@ -1746,6 +1795,19 @@ window.__ModuleLoader__.load({
           return () => { style.remove() }
         }, 'quick-switch: stylesheet')
 
+        const statusSource = createOptionalServiceObservable(
+          ctx,
+          'uiSession:sessionStatus',
+          scope => scope.get?.('uiSession:sessionStatus') ?? scope.get?.('uiSession')?.sessionStatus ?? null,
+          EMPTY_STATUS_MAP,
+        )
+        const panelInfoSource = createOptionalServiceObservable(
+          ctx,
+          'layout',
+          scope => scope.get?.('layout')?.panelInfo ?? scope.layout?.panelInfo ?? null,
+          EMPTY_PANEL_INFO,
+        )
+
         const selectSession = (sessionId) => {
           closePalette()
           mru.record(sessionId)
@@ -1757,8 +1819,8 @@ window.__ModuleLoader__.load({
           paletteStore,
           sessionsSource: ctx.sessions.list,
           workspacesSource: ctx.workspaces.list,
-          getStatusSource: () => ctx.get('uiSession')?.sessionStatus ?? null,
-          panelInfoSource: ctx.get('layout')?.panelInfo ?? null,
+          statusSource,
+          panelInfoSource,
           shortcutsCatalogSource: ctx.shortcuts.catalog,
           mruSource: mru.store,
           getHostHome: () => ctx.get('remote')?.$host?.home,
@@ -1785,7 +1847,11 @@ window.__ModuleLoader__.load({
                 return {
                   status: 'handled',
                   run: () => {
-                    if (typeof Primitives.closeTopModal === 'function' && typeof document !== 'undefined') {
+                    if (
+                      typeof Primitives.Modal === 'function'
+                      && typeof Primitives.closeTopModal === 'function'
+                      && typeof document !== 'undefined'
+                    ) {
                       Primitives.closeTopModal(document)
                     } else {
                       closePalette()
