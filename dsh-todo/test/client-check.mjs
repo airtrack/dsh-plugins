@@ -608,6 +608,188 @@ async function renderLoaded(component, props) {
   })
 }
 
+{
+  // Restore realistic snapshot and verify new UI elements + optimistic FIFO queue
+  const freshSnapshot = {
+    ...storeSnapshot,
+    now: Date.now() + 1000,
+    pendingTotal: 3,
+    groups: {
+      [workspaceKey]: {
+        ...storeSnapshot.groups[workspaceKey],
+        pending: 3,
+        done: 1,
+        total: 4,
+      },
+    },
+  }
+  nextSnapshot = freshSnapshot
+  const ctx = fakeCtx({ slots: ALL_SLOTS })
+  await settle()
+  plugin.apply(ctx.ctx)
+  await settle()
+  const pageComponent = ctx.registrations.find(entry => entry.options.name === 'main').component
+  const detailComponent = ctx.registrations.find(entry => entry.options.name === 'sidebar.right.pane.tab').component
+  const iconComponent = ctx.registrations.find(entry => entry.options.name === 'sidebar.panellist').component
+
+  await check('workspace cards display abbreviated paths, todo previews, and progress bars', async () => {
+    const page = await renderLoaded(pageComponent, { t: translate })
+    assert.equal(byClass(page, 'tz_overview_bar').length, 1)
+    assert.equal(byClass(page, 'tz_search_input').length, 1)
+    const card = byClass(page, 'tz_card')[0]
+    assert.equal(byClass(card, 'tz_card_path')[0].props.children, '~/work/alpha')
+    assert.equal(byClass(card, 'tz_card_preview_item').length, 3)
+    assert.equal(byClass(card, 'tz_card_progress').length, 1)
+  })
+
+  await check('detail view separates pending and completed todos with a collapsible divider', () => {
+    const detail = detailComponent({ t: translate, sessionId: 'session-1', useSessions: useSessionsStub })
+    const dividers = byClass(detail, 'tz_done_divider')
+    assert.equal(dividers.length, 1)
+    assert.equal(dividers[0].props['aria-expanded'], true)
+    assert.equal(byClass(detail, 'tz_progress_row').length, 1)
+  })
+
+  await check('rapid consecutive toggles update optimistically and serialize without dropping clicks', async () => {
+    const resolvers = []
+    const queuedBodies = []
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (_url, init) => {
+      const body = init?.body === undefined ? undefined : JSON.parse(init.body)
+      queuedBodies.push(body)
+      return new Promise(resolve => {
+        resolvers.push(value => resolve({
+          ok: true,
+          status: 200,
+          async json() { return { ok: true, value } },
+        }))
+      })
+    }
+    try {
+      const detail = detailComponent({ t: translate, sessionId: 'session-1', useSessions: useSessionsStub })
+      const checks = byClass(detail, 'tz_check')
+      // Fire two rapid clicks before the first request resolves.
+      checks[0].props.onChange({ target: { checked: true } })
+      checks[1].props.onChange({ target: { checked: true } })
+
+      // Optimistic count updates immediately (3 -> 1) before either response returns.
+      const iconDuring = iconComponent({ size: 18, active: false })
+      assert.equal(byClass(iconDuring, 'tz_badge')[0].props.children, '1')
+      // First request is in flight; second waits in the FIFO queue.
+      assert.equal(queuedBodies.length, 1)
+      assert.equal(queuedBodies[0].id, 't-1')
+
+      // Resolve first request with intermediate snapshot (pendingTotal: 2);
+      // optimistic state must NOT regress back to 2 while second is still pending.
+      resolvers.shift()({ ...freshSnapshot, now: Date.now() + 2000, pendingTotal: 2 })
+      await settle()
+      assert.equal(queuedBodies.length, 2)
+      assert.equal(queuedBodies[1].id, 't-2')
+      const iconMid = iconComponent({ size: 18, active: false })
+      assert.equal(byClass(iconMid, 'tz_badge')[0].props.children, '1')
+
+      // Resolve second request with final authoritative snapshot (pendingTotal: 1).
+      resolvers.shift()({ ...freshSnapshot, now: Date.now() + 3000, pendingTotal: 1 })
+      await settle()
+      const iconAfter = iconComponent({ size: 18, active: false })
+      assert.equal(byClass(iconAfter, 'tz_badge')[0].props.children, '1')
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  await check('opening a workspace card and returning keeps an identical hook sequence', async () => {
+    // Stateful hook dispatcher that enforces React's Rules of Hooks on TodoPanel.
+    const hookState = []
+    let tracking = false
+    let cursor = 0
+    let trace = []
+    const StatefulReact = {
+      createElement: ReactShim.createElement,
+      useState(initial) {
+        if (!tracking) return ReactShim.useState(initial)
+        const idx = cursor++
+        trace.push('useState')
+        if (!(idx in hookState)) hookState[idx] = typeof initial === 'function' ? initial() : initial
+        return [hookState[idx], next => {
+          hookState[idx] = typeof next === 'function' ? next(hookState[idx]) : next
+        }]
+      },
+      useMemo(factory) {
+        if (!tracking) return ReactShim.useMemo(factory)
+        cursor++
+        trace.push('useMemo')
+        return factory()
+      },
+      useCallback(fn) {
+        if (!tracking) return ReactShim.useCallback(fn)
+        cursor++
+        trace.push('useCallback')
+        return fn
+      },
+      useRef(initial) {
+        if (!tracking) return ReactShim.useRef(initial)
+        const idx = cursor++
+        trace.push('useRef')
+        if (!(idx in hookState)) hookState[idx] = { current: initial }
+        return hookState[idx]
+      },
+      useEffect() {
+        if (!tracking) return
+        cursor++
+        trace.push('useEffect')
+      },
+      useSyncExternalStore(sub, getSnapshot) {
+        if (!tracking) return ReactShim.useSyncExternalStore(sub, getSnapshot)
+        cursor++
+        trace.push('useSyncExternalStore')
+        return getSnapshot()
+      },
+    }
+    const statefulPlugin = captured.factory(specifier => {
+      if (specifier === 'react') return StatefulReact
+      throw new Error(`unexpected require(${specifier})`)
+    })
+    nextSnapshot = freshSnapshot
+    const sCtx = fakeCtx({ slots: ALL_SLOTS })
+    statefulPlugin.apply(sCtx.ctx)
+    await settle()
+    const StatefulPage = sCtx.registrations.find(entry => entry.options.name === 'main').component
+
+    const renderPage = () => {
+      cursor = 0
+      trace = []
+      tracking = true
+      let tree
+      try {
+        tree = StatefulPage({ t: translate })
+      } finally {
+        tracking = false
+      }
+      return { tree, hooks: [...trace] }
+    }
+
+    const overview = renderPage()
+    const card = byClass(overview.tree, 'tz_card')[0]
+    assert.ok(card, 'overview should render workspace card')
+    card.props.onClick()
+
+    const detail = renderPage()
+    assert.deepEqual(detail.hooks, overview.hooks, 'TodoPanel hook order must match between overview and detail')
+    assert.equal(byClass(detail.tree, 'tz_page_detail').length, 1)
+    assert.equal(byClass(detail.tree, 'tz_detail_title')[0].props.children, 'Alpha')
+    assert.equal(byClass(detail.tree, 'tz_row').length, 4)
+
+    const back = byClass(detail.tree, 'tz_back')[0]
+    assert.ok(back, 'detail view must render a back button')
+    back.props.onClick()
+
+    const backOverview = renderPage()
+    assert.deepEqual(backOverview.hooks, overview.hooks, 'TodoPanel hook order must match after returning')
+    assert.equal(byClass(backOverview.tree, 'tz_grid').length, 1)
+  })
+}
+
 await check('the module registers no DOM/global side effects outside apply', () => {
   assert.equal(captured.id, '@local/dsh-todo')
 })
