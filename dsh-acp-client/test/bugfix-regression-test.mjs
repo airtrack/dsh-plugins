@@ -17,6 +17,7 @@
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { Readable, PassThrough } from 'node:stream'
 import vm from 'node:vm'
 import { apply as applyHostPlugin } from '../index.js'
@@ -2402,6 +2403,492 @@ app.connect(stream)
       globalThis.cancelAnimationFrame = prevCancelRaf
       if (prevNavigator === undefined) Reflect.deleteProperty(globalThis, 'navigator')
       else Object.defineProperty(globalThis, 'navigator', prevNavigator)
+    }
+  }
+
+  // ===========================================================================
+  // 9. Per-agent defaultMode: backend attach/persist, HTTP route, and UI
+  // ===========================================================================
+  console.log('9. Per-agent defaultMode (attach, live runtime preservation, fallback, route, UI)')
+  {
+    const dmWork = await mkdtemp(join(tmpdir(), 'acp-dm-work-'))
+    const dmDir = await mkdtemp(join(tmpdir(), 'acp-dm-dir-'))
+    const dmLog = join(dmWork, 'fake-config.jsonl')
+    const fakeConfigFixture = fileURLToPath(new URL('./fixtures/fake-config-agent.mjs', import.meta.url))
+    const configOnlyAgentPath = join(dmWork, 'config-only-mode-agent.mjs')
+    await writeFile(configOnlyAgentPath, `
+import { Readable, Writable } from 'node:stream'
+import { agent, ndJsonStream } from ${JSON.stringify(ACP_SDK_URL)}
+
+const rejectMode = process.env.REJECT_MODE === '1'
+let currentMode = 'ask'
+let counter = 0
+const opts = () => [{
+  id: 'mode',
+  name: 'Mode',
+  category: 'mode',
+  type: 'select',
+  currentValue: currentMode,
+  options: [
+    { value: 'ask', name: 'Ask' },
+    { value: 'auto', name: 'Auto' },
+  ],
+}]
+
+const app = agent({ name: 'config-only-mode-agent' })
+app.onRequest('initialize', () => ({ protocolVersion: 1, agentCapabilities: {} }))
+app.onRequest('session/new', () => {
+  counter += 1
+  currentMode = 'ask'
+  return { sessionId: 'cfg-mode-' + counter, configOptions: opts() }
+})
+app.onRequest('session/set_config_option', ({ params }) => {
+  if (rejectMode) throw new Error('mode change refused by policy')
+  if (params.configId === 'mode') currentMode = String(params.value)
+  return { configOptions: opts() }
+})
+app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)))
+`)
+
+    const readJsonl = async (p) => (await readFile(p, 'utf8')).trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+
+    try {
+      const dmHarness = makeHarnessContext(dmWork)
+      const dm = new AcpManager(dmHarness.ctx, { dir: dmDir, logger: dmHarness.logger })
+      await dm.load()
+      await dm.saveConfig([
+        {
+          id: 'fake',
+          name: 'Fake Config',
+          command: NODE,
+          args: [fakeConfigFixture],
+          env: { FAKE_CONFIG_LOG: dmLog },
+          enabled: true,
+        },
+        {
+          id: 'cfg-only',
+          name: 'Config Only',
+          command: NODE,
+          args: [configOnlyAgentPath],
+          env: {},
+          enabled: true,
+          defaultMode: 'auto',
+        },
+        {
+          id: 'cfg-reject',
+          name: 'Config Reject',
+          command: NODE,
+          args: [configOnlyAgentPath],
+          env: { REJECT_MODE: '1' },
+          enabled: true,
+          defaultMode: 'auto',
+        },
+      ])
+
+      // Reject non-string defaultMode on config & setDefaultMode boundaries.
+      let badConfigRejected = false
+      try {
+        await dm.saveConfig([{ id: 'bad', name: 'Bad', command: NODE, args: [], env: {}, defaultMode: 42 }])
+      } catch (error) {
+        badConfigRejected = String(error.message).includes('defaultMode')
+      }
+      check('saveConfig rejects non-string defaultMode', badConfigRejected)
+
+      let badSetDefaultRejected = false
+      try {
+        await dm.setDefaultMode('fake', 42)
+      } catch (error) {
+        badSetDefaultRejected = String(error.message).includes('defaultMode')
+      }
+      check('setDefaultMode rejects non-string modeId', badSetDefaultRejected)
+
+      // Attach first session without defaultMode -> starts in agent default ('default'), populates knownModes.
+      dmHarness.makeSession('dm-s1')
+      const s1State = await dm.attach('dm-s1', 'fake')
+      check('attach without defaultMode starts in agent default and reports defaultMode=null',
+        s1State.currentModeId === 'default' && s1State.defaultMode === null,
+        JSON.stringify({ mode: s1State.currentModeId, defaultMode: s1State.defaultMode }))
+      const cfgAfterS1 = dm.configView()
+      check('configView exposes knownModes discovered from attached session',
+        cfgAfterS1.knownModes?.fake?.map(m => m.id).join(',') === 'default,plan',
+        JSON.stringify(cfgAfterS1.knownModes))
+
+      // Set defaultMode via setDefaultMode -> persists, updates views, does NOT restart live process.
+      const setRes = await dm.setDefaultMode('fake', 'plan')
+      check('setDefaultMode returns backendId and persisted defaultMode',
+        setRes.backendId === 'fake' && setRes.defaultMode === 'plan')
+      const agentsDisk = JSON.parse(await readFile(join(dmDir, 'agents.json'), 'utf8')).agents
+      const fakeDisk = agentsDisk.find(a => a.id === 'fake')
+      check('setDefaultMode persists defaultMode in agents.json without dropping env',
+        fakeDisk?.defaultMode === 'plan' && fakeDisk?.env?.FAKE_CONFIG_LOG === dmLog)
+      check('stateView and backendsView reflect updated defaultMode without mutating existing session mode',
+        dm.stateView('dm-s1').defaultMode === 'plan'
+          && dm.stateView('dm-s1').currentModeId === 'default'
+          && dm.backendsView().find(b => b.id === 'fake')?.defaultMode === 'plan')
+
+      // Attach second session -> automatically switches to 'plan' on the SAME live process.
+      dmHarness.makeSession('dm-s2')
+      const s2State = await dm.attach('dm-s2', 'fake')
+      const logAfterS2 = await readJsonl(dmLog)
+      const startsAfterS2 = logAfterS2.filter(e => e.event === 'process-start').length
+      check('new attach automatically applies defaultMode without restarting the live backend process',
+        s2State.currentModeId === 'plan'
+          && s2State.modes?.currentModeId === 'plan'
+          && s2State.configOptions?.find(o => o.id === 'mode')?.currentValue === 'plan'
+          && startsAfterS2 === 1,
+        `mode=${s2State.currentModeId} starts=${startsAfterS2}`)
+
+      // Persisted mapping stores applied defaultMode so restart restores it before first prompt.
+      const sessionsDisk = JSON.parse(await readFile(join(dmDir, 'sessions.json'), 'utf8')).sessions
+      check('mapping persists defaultMode applied on attach',
+        sessionsDisk['dm-s2']?.currentModeId === 'plan'
+          && sessionsDisk['dm-s2']?.selections?.mode?.value === 'plan')
+
+      // saveConfig changing ONLY defaultMode & name keeps live process alive.
+      const currentAgents = dm.configView().agents
+      await dm.saveConfig(currentAgents.map(a => a.id === 'fake' ? { ...a, name: 'Fake Renamed', defaultMode: 'nonexistent' } : a))
+      dmHarness.makeSession('dm-s3')
+      const s3State = await dm.attach('dm-s3', 'fake')
+      const logAfterS3 = await readJsonl(dmLog)
+      const startsAfterS3 = logAfterS3.filter(e => e.event === 'process-start').length
+      const invalidModeAttempted = logAfterS3.some(e => e.event === 'set_mode' && e.modeId === 'nonexistent')
+      check('saveConfig editing only name/defaultMode keeps live process; unsupported defaultMode falls back safely',
+        s3State.attached === true
+          && startsAfterS3 === 1
+          && !invalidModeAttempted
+          && s3State.debug.some(entry => String(entry?.message ?? '').includes('not offered')),
+        `mode=${s3State.currentModeId} starts=${startsAfterS3} invalidAttempt=${invalidModeAttempted} debug=${JSON.stringify(s3State.debug)}`)
+
+      // saveConfig changing env DOES retire live process.
+      await dm.saveConfig(dm.configView().agents.map(a => a.id === 'fake'
+        ? { ...a, env: { ...a.env, EXTRA_FLAG: '1' }, defaultMode: 'plan' }
+        : a))
+      dmHarness.makeSession('dm-s4')
+      const s4State = await dm.attach('dm-s4', 'fake')
+      const startsAfterS4 = (await readJsonl(dmLog)).filter(e => e.event === 'process-start').length
+      check('saveConfig editing env retires live process and re-applies defaultMode on next attach',
+        startsAfterS4 === 2 && s4State.currentModeId === 'plan',
+        `starts=${startsAfterS4} mode=${s4State.currentModeId}`)
+
+      // ConfigOptions-only mode agent applies defaultMode via session/set_config_option.
+      dmHarness.makeSession('dm-cfg-ok')
+      const cfgOkState = await dm.attach('dm-cfg-ok', 'cfg-only')
+      check('configOptions-only mode agent applies defaultMode via set_config_option',
+        cfgOkState.currentModeId === 'auto'
+          && cfgOkState.configOptions.find(o => o.id === 'mode')?.currentValue === 'auto',
+        JSON.stringify(cfgOkState))
+
+      // Agent rejecting defaultMode RPC still attaches cleanly without throwing.
+      dmHarness.makeSession('dm-cfg-rej')
+      const cfgRejState = await dm.attach('dm-cfg-rej', 'cfg-reject')
+      check('agent rejecting defaultMode RPC keeps initial mode and succeeds attach',
+        cfgRejState.attached === true
+          && cfgRejState.currentModeId === 'ask'
+          && cfgRejState.debug.some(entry => String(entry?.message ?? '').includes('failed to apply defaultMode')),
+        JSON.stringify({ mode: cfgRejState.currentModeId, debug: cfgRejState.debug }))
+
+      // Clearing defaultMode removes it cleanly from agents.json and views.
+      const clearRes = await dm.setDefaultMode('fake', null)
+      const clearedDisk = JSON.parse(await readFile(join(dmDir, 'agents.json'), 'utf8')).agents.find(a => a.id === 'fake')
+      check('setDefaultMode(id, null) clears defaultMode from disk and views',
+        clearRes.defaultMode === null
+          && !('defaultMode' in (clearedDisk ?? {}))
+          && dm.stateView('dm-s2').defaultMode === null)
+
+      await dm.dispose()
+
+      // Host restart restores defaultMode applied during attach before the first prompt.
+      const dmRestartHarness = makeHarnessContext(dmWork)
+      dmRestartHarness.makeSession('dm-s2')
+      const dm2 = new AcpManager(dmRestartHarness.ctx, { dir: dmDir, logger: dmRestartHarness.logger })
+      await dm2.load()
+      check('restarted host shows attach-applied defaultMode before prompt',
+        dm2.stateView('dm-s2').currentModeId === 'plan')
+      await dm2.prompt('dm-s2', 'verify default mode after restart')
+      await waitUntil(() => dmRestartHarness.events.get('dm-s2')?.some(e => e.type === 'turn/end'))
+      const assistantMsg = dmRestartHarness.events.get('dm-s2')?.find(e => e.type === 'assistant/message')
+      const replyText = (assistantMsg?.data?.message?.content ?? []).filter(b => b.type === 'text').map(b => b.text).join('')
+      check('restarted host prompt runs with attach-applied defaultMode',
+        replyText.includes('mode=plan'), replyText)
+      await dm2.dispose()
+
+      // Host HTTP route POST /default-mode + GET /config knownModes
+      const dmPrevHome = process.env.DSH_HOME
+      const dmHostHome = await mkdtemp(join(tmpdir(), 'acp-dm-host-'))
+      process.env.DSH_HOME = dmHostHome
+      const dmHostCleanups = []
+      let dmRoute
+      const dmHostHarness = makeHarnessContext(dmWork)
+      dmHostHarness.ctx.webServer = { register(def) { dmRoute = def; return () => {} } }
+      dmHostHarness.ctx.inject = () => () => {}
+      dmHostHarness.ctx.effect = (fn) => {
+        const c = fn()
+        if (typeof c === 'function') dmHostCleanups.push(c)
+        return () => {}
+      }
+      try {
+        applyHostPlugin(dmHostHarness.ctx)
+        const callRoute = async (method, urlPath, body) => {
+          const payload = body === undefined ? [] : [Buffer.from(JSON.stringify(body))]
+          const req = Object.assign(Readable.from(payload), {
+            method,
+            url: urlPath,
+            headers: { host: '127.0.0.1', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+          })
+          const chunks = []
+          const res = new PassThrough()
+          res.statusCode = 200
+          res.headersSent = false
+          res.headers = new Map()
+          res.setHeader = (k, v) => { res.headers.set(k.toLowerCase(), v) }
+          res.on('data', chunk => chunks.push(chunk))
+          const ended = new Promise(resolve => res.on('end', resolve))
+          await dmRoute.handler(req, res)
+          await ended
+          return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        }
+        const seedCfg = await callRoute('PUT', '/plugin-acp/config', {
+          agents: [{ id: 'route-agent', name: 'Route Agent', command: NODE, args: [fakeConfigFixture], env: {}, enabled: true }],
+        })
+        check('PUT /config succeeds for route test', seedCfg.ok === true)
+        const setRouteRes = await callRoute('POST', '/plugin-acp/default-mode', { backendId: 'route-agent', modeId: 'plan' })
+        check('POST /default-mode sets defaultMode via HTTP route',
+          setRouteRes.ok === true && setRouteRes.backendId === 'route-agent' && setRouteRes.defaultMode === 'plan',
+          JSON.stringify(setRouteRes))
+        const getCfgRes = await callRoute('GET', '/plugin-acp/config')
+        check('GET /config returns updated defaultMode',
+          getCfgRes.ok === true && getCfgRes.agents?.[0]?.defaultMode === 'plan',
+          JSON.stringify(getCfgRes))
+        const clearRouteRes = await callRoute('POST', '/plugin-acp/default-mode', { backendId: 'route-agent', modeId: null })
+        check('POST /default-mode clears defaultMode when modeId is null',
+          clearRouteRes.ok === true && clearRouteRes.defaultMode === null,
+          JSON.stringify(clearRouteRes))
+      } finally {
+        for (const c of dmHostCleanups) await c?.()
+        if (dmPrevHome === undefined) delete process.env.DSH_HOME
+        else process.env.DSH_HOME = dmPrevHome
+        await rm(dmHostHome, { recursive: true, force: true }).catch(() => {})
+      }
+
+      // Client UI: ModeChip one-click set/clear default + Settings AgentRow select/input
+      const defaultModePosts = []
+      const configPuts = []
+      let uiDefaultMode = null
+      let uiAgents = [
+        { id: 'agy', name: 'Antigravity', command: '/usr/bin/agy', args: ['acp'], env: {}, enabled: true },
+        { id: 'fresh', name: 'Fresh Agent', command: '/usr/bin/fresh', args: [], env: {}, enabled: true },
+      ]
+      const c9 = await mountClientBundle(async (url, init) => {
+        const u = String(url)
+        if (u.endsWith('/sessions')) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                ok: true,
+                sessions: { 'sess-dm': { backendId: 'agy', backendName: 'Antigravity', status: 'idle', running: false, lastTurn: null } },
+                backends: [{ id: 'agy', name: 'Antigravity', ...(uiDefaultMode === null ? {} : { defaultMode: uiDefaultMode }) }],
+              }
+            },
+          }
+        }
+        if (u.includes('/state?')) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                ok: true,
+                state: {
+                  attached: true,
+                  sessionId: 'sess-dm',
+                  backendId: 'agy',
+                  backendName: 'Antigravity',
+                  defaultMode: uiDefaultMode,
+                  running: false,
+                  status: 'idle',
+                  configOptions: [],
+                  modes: {
+                    currentModeId: 'plan',
+                    availableModes: [
+                      { id: 'default', name: 'Default' },
+                      { id: 'plan', name: 'Plan' },
+                    ],
+                  },
+                  currentModeId: 'plan',
+                  commands: [],
+                },
+              }
+            },
+          }
+        }
+        if (u.endsWith('/default-mode')) {
+          const body = JSON.parse(init?.body ?? '{}')
+          defaultModePosts.push(body)
+          uiDefaultMode = body.modeId ?? null
+          return { ok: true, status: 200, async json() { return { ok: true, backendId: body.backendId, defaultMode: uiDefaultMode } } }
+        }
+        if (u.endsWith('/config') && (init?.method ?? 'GET') === 'GET') {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                ok: true,
+                agents: uiAgents,
+                knownModes: {
+                  agy: [{ id: 'default', name: 'Default' }, { id: 'plan', name: 'Plan' }],
+                },
+                examples: [],
+                path: '/tmp/agents.json',
+              }
+            },
+          }
+        }
+        if (u.endsWith('/config') && init?.method === 'PUT') {
+          const body = JSON.parse(init?.body ?? '{}')
+          configPuts.push(body)
+          uiAgents = body.agents
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                ok: true,
+                agents: uiAgents,
+                knownModes: {
+                  agy: [{ id: 'default', name: 'Default' }, { id: 'plan', name: 'Plan' }],
+                },
+                examples: [],
+                path: '/tmp/agents.json',
+              }
+            },
+          }
+        }
+        throw new Error(`unexpected fetch: ${u}`)
+      })
+
+      try {
+        await new Promise(resolve => setTimeout(resolve, 20))
+        const findNode9 = (node, pred) => {
+          if (node === null || node === undefined || typeof node !== 'object') return undefined
+          if (Array.isArray(node)) {
+            for (const item of node) {
+              const hit = findNode9(item, pred)
+              if (hit !== undefined) return hit
+            }
+            return undefined
+          }
+          if (pred(node)) return node
+          const kids = Array.isArray(node.props?.children) ? node.props.children : [node.props?.children]
+          for (const child of kids) {
+            const hit = findNode9(child, pred)
+            if (hit !== undefined) return hit
+          }
+          return undefined
+        }
+        const findAll9 = (node, pred, acc = []) => {
+          if (node === null || node === undefined || typeof node !== 'object') return acc
+          if (Array.isArray(node)) {
+            for (const item of node) findAll9(item, pred, acc)
+            return acc
+          }
+          if (pred(node)) acc.push(node)
+          const kids = Array.isArray(node.props?.children) ? node.props.children : [node.props?.children]
+          for (const child of kids) findAll9(child, pred, acc)
+          return acc
+        }
+
+        const Composer9 = c9.slotEntries.get('conversation.composer').at(-1).component
+        const Settings9 = c9.slotEntries.get('settings.section')[0].component
+        const t9 = (key, params) => {
+          if (params === undefined) return key
+          return `${key}:${JSON.stringify(params)}`
+        }
+        const comp9 = c9.reactHarness.mount(Composer9, {
+          sessionId: 'sess-dm',
+          matched: { backendId: 'agy', backendName: 'Antigravity' },
+          t: t9,
+        })
+        await new Promise(resolve => setTimeout(resolve, 20))
+        const modeChipEl = findNode9(comp9.lastTree, n => typeof n.type === 'function' && n.type.name === 'ModeChip')
+        const modeChipInst = c9.reactHarness.mount(modeChipEl.type, modeChipEl.props)
+        const modePopup1 = findNode9(modeChipInst.lastTree, n => typeof n.type === 'function' && n.type.name === 'PopupMenu')
+        const items1 = modePopup1?.props?.items ?? []
+        check('ModeChip includes separator and set-default action for current mode',
+          items1.some(i => i.type === 'separator')
+            && items1.some(i => i.id === 'action:set-default' && i.label.includes('Plan')),
+          JSON.stringify(items1))
+
+        // Click set-default action -> POSTs /default-mode and updates store state.
+        modePopup1.props.onSelect('action:set-default')
+        await new Promise(resolve => setTimeout(resolve, 20))
+        check('ModeChip set-default posts backendId and current modeId',
+          defaultModePosts.length === 1
+            && defaultModePosts[0].backendId === 'agy'
+            && defaultModePosts[0].modeId === 'plan',
+          JSON.stringify(defaultModePosts))
+
+        const modeChipEl2 = findNode9(comp9.lastTree, n => typeof n.type === 'function' && n.type.name === 'ModeChip')
+        modeChipInst.render(modeChipEl2.props)
+        const modePopup2 = findNode9(modeChipInst.lastTree, n => typeof n.type === 'function' && n.type.name === 'PopupMenu')
+        const items2 = modePopup2?.props?.items ?? []
+        check('ModeChip annotates default mode and switches action to clear-default',
+          items2.some(i => i.id === 'mode:plan' && i.label.includes('composer.modeDefault'))
+            && items2.some(i => i.id === 'action:clear-default'),
+          JSON.stringify(items2))
+
+        // Click clear-default action -> POSTs modeId: null.
+        modePopup2.props.onSelect('action:clear-default')
+        await new Promise(resolve => setTimeout(resolve, 20))
+        check('ModeChip clear-default posts modeId=null',
+          defaultModePosts.length === 2 && defaultModePosts[1].modeId === null,
+          JSON.stringify(defaultModePosts))
+        modeChipInst.unmount()
+        comp9.unmount()
+
+        // Settings page: knownModes -> <select>, unknown -> input; saving forwards defaultMode.
+        const settings9 = c9.reactHarness.mount(Settings9, { t: t9 })
+        await new Promise(resolve => setTimeout(resolve, 20))
+        const rowEls = findAll9(settings9.lastTree, n => typeof n.type === 'function' && n.type.name === 'AgentRow')
+        check('AgentsSection renders AgentRow with knownModes for discovered backend',
+          rowEls.length === 2
+            && rowEls[0].props.knownModes?.length === 2
+            && rowEls[1].props.knownModes?.length === 0)
+
+        const agyRowInst = c9.reactHarness.mount(rowEls[0].type, rowEls[0].props)
+        const modeSelect = findNode9(agyRowInst.lastTree, n => n.type === 'select' && n.props?.['aria-label'] === 'settings.defaultMode')
+        check('AgentRow with knownModes renders <select> with follow-agent-default + known modes',
+          modeSelect !== undefined
+            && findAll9(modeSelect, n => n.type === 'option').map(o => o.props.value).join(',') === ',default,plan')
+        modeSelect.props.onChange({ target: { value: 'plan' } })
+
+        const freshRowInst = c9.reactHarness.mount(rowEls[1].type, rowEls[1].props)
+        const modeInput = findNode9(freshRowInst.lastTree, n => typeof n.type === 'function' && n.type.name === 'NativeInput' && n.props?.['aria-label'] === 'settings.defaultMode')
+        check('AgentRow without knownModes falls back to text input for manual mode id',
+          modeInput !== undefined)
+        modeInput.props.onChange({ target: { value: 'acceptEdits' } })
+
+        const saveBtn = findAll9(settings9.lastTree, n => typeof n.type === 'function' && n.type.name === 'NativeButton')
+          .find(b => b.props?.variant === 'primary')
+        saveBtn?.props?.onClick?.()
+        await new Promise(resolve => setTimeout(resolve, 20))
+        check('Settings Save submits chosen defaultMode values in PUT /config',
+          configPuts.length === 1
+            && configPuts[0].agents?.find(a => a.id === 'agy')?.defaultMode === 'plan'
+            && configPuts[0].agents?.find(a => a.id === 'fresh')?.defaultMode === 'acceptEdits',
+          JSON.stringify(configPuts))
+
+        agyRowInst.unmount()
+        freshRowInst.unmount()
+        settings9.unmount()
+      } finally {
+        c9.cleanup()
+      }
+    } finally {
+      await rm(dmWork, { recursive: true, force: true }).catch(() => {})
+      await rm(dmDir, { recursive: true, force: true }).catch(() => {})
     }
   }
 } finally {

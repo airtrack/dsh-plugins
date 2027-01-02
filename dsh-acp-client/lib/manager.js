@@ -466,6 +466,14 @@ function normalizeAgent(raw, index) {
     }
     for (const [key, value] of Object.entries(raw.env)) env[String(key)] = String(value)
   }
+  let defaultMode
+  if (raw.defaultMode !== undefined && raw.defaultMode !== null) {
+    if (typeof raw.defaultMode !== 'string') {
+      throw new Error(`agents[${index}] (${id}) defaultMode must be a string`)
+    }
+    const trimmed = raw.defaultMode.trim()
+    if (trimmed !== '') defaultMode = trimmed
+  }
   return {
     id,
     name,
@@ -473,7 +481,18 @@ function normalizeAgent(raw, index) {
     args,
     env,
     enabled: raw.enabled !== false,
+    ...(defaultMode === undefined ? {} : { defaultMode }),
   }
+}
+
+/** Process-affecting fields of an agent config; metadata edits (name, defaultMode) keep a live process. */
+function runtimeConfigSignature(agent) {
+  return JSON.stringify({
+    command: agent.command,
+    args: agent.args,
+    env: agent.env,
+    enabled: agent.enabled,
+  })
 }
 
 /** Reject duplicate ids after normalization. */
@@ -547,7 +566,7 @@ export class AcpManager {
 
   constructor(ctx, { dir, logger, cancelSettleTimeoutMs = CANCEL_SETTLE_TIMEOUT_MS }) {
     this.#ctx = ctx
-    this.#logger = logger
+    this.#logger = logger ?? { info() {}, warn() {}, error() {}, debug() {} }
     this.#dir = dir
     this.#agentsPath = join(dir, 'agents.json')
     this.#sessionsPath = join(dir, 'sessions.json')
@@ -625,11 +644,51 @@ export class AcpManager {
 
   /** Backend configuration, safe for the settings page (the caller is the owner). */
   configView() {
+    const knownModes = {}
+    for (const agent of this.#agents) {
+      const modes = this.#knownModesFor(agent.id)
+      if (modes.length > 0) knownModes[agent.id] = modes
+    }
     return {
       agents: this.#agents.map(agent => ({ ...agent })),
+      knownModes,
       path: this.#agentsPath,
       examples: [...EXAMPLE_AGENTS, ...this.#selfExamples()],
     }
+  }
+
+  /** Known modes advertised by a backend in live records or persisted session snapshots. */
+  #knownModesFor(backendId) {
+    const sources = []
+    for (const record of this.#records.values()) {
+      if (record.backendId !== backendId) continue
+      const list = record.modes?.availableModes ?? modesFromConfigOptions(record.configOptions)?.availableModes
+      if (Array.isArray(list) && list.length > 0) {
+        sources.push({ rank: 2, at: record.lastUpdateAt ?? 0, list })
+      }
+    }
+    for (const mapping of this.#mappings.values()) {
+      if (mapping.backendId !== backendId) continue
+      const list = mapping.modes?.availableModes ?? modesFromConfigOptions(mapping.configOptions)?.availableModes
+      if (Array.isArray(list) && list.length > 0) {
+        sources.push({ rank: 1, at: mapping.updatedAt ?? mapping.createdAt ?? 0, list })
+      }
+    }
+    sources.sort((a, b) => (b.rank - a.rank) || (b.at - a.at))
+    const seen = new Set()
+    const out = []
+    for (const source of sources) {
+      for (const mode of source.list) {
+        if (typeof mode?.id !== 'string' || mode.id === '' || seen.has(mode.id)) continue
+        seen.add(mode.id)
+        out.push({
+          id: mode.id,
+          name: String(mode.name ?? mode.id),
+          ...(mode.description === undefined ? {} : { description: String(mode.description) }),
+        })
+      }
+    }
+    return out
   }
 
   /**
@@ -657,21 +716,60 @@ export class AcpManager {
     const agents = normalizeAgents(raw)
     await writeJson(this.#agentsPath, { agents })
     this.#agents = agents
-    // Retire runtimes whose configuration changed or disappeared.
+    // Retire runtimes whose process configuration changed, disappeared, or was disabled.
     for (const [id, runtime] of [...this.#runtimes]) {
       const next = agents.find(agent => agent.id === id)
-      if (next === undefined || JSON.stringify(next) !== JSON.stringify(runtime.cfg)) {
+      if (next === undefined || next.enabled === false || runtimeConfigSignature(next) !== runtimeConfigSignature(runtime.cfg)) {
         await this.#retireRuntime(id)
+      } else {
+        runtime.cfg = next
       }
     }
     return this.configView()
+  }
+
+  /**
+   * Set or clear the default working mode applied to newly attached sessions
+   * for one configured backend without restarting its live process.
+   * @param {string} backendId
+   * @param {string | null | undefined} modeId
+   */
+  async setDefaultMode(backendId, modeId) {
+    if (this.#disposed) throw new Error('ACP manager is disposed')
+    const id = typeof backendId === 'string' ? backendId.trim() : ''
+    if (id === '') throw new Error('a backend id is required')
+    if (modeId !== undefined && modeId !== null && typeof modeId !== 'string') {
+      throw new Error('defaultMode must be a string or null')
+    }
+    const trimmed = typeof modeId === 'string' ? modeId.trim() : ''
+    const nextDefault = trimmed === '' ? undefined : trimmed
+    const index = this.#agents.findIndex(agent => agent.id === id)
+    if (index < 0) throw new Error(`unknown ACP agent "${id}"`)
+    const current = this.#agents[index]
+    const updated = { ...current }
+    if (nextDefault === undefined) delete updated.defaultMode
+    else updated.defaultMode = nextDefault
+    const agents = this.#agents.map((agent, entryIndex) => entryIndex === index ? updated : agent)
+    await writeJson(this.#agentsPath, { agents })
+    this.#agents = agents
+    const runtime = this.#runtimes.get(id)
+    if (runtime !== undefined) runtime.cfg = updated
+    this.#logger?.info?.(`acp-client: default mode for "${updated.name}" set to ${nextDefault ?? '(agent default)'}`)
+    return {
+      backendId: id,
+      defaultMode: nextDefault ?? null,
+    }
   }
 
   /** Public backend roster for the picker. */
   backendsView() {
     return this.#agents
       .filter(agent => agent.enabled)
-      .map(agent => ({ id: agent.id, name: agent.name }))
+      .map(agent => ({
+        id: agent.id,
+        name: agent.name,
+        ...(agent.defaultMode === undefined ? {} : { defaultMode: agent.defaultMode }),
+      }))
   }
 
   /** Every persisted ACP session, for the client store. */
@@ -853,18 +951,59 @@ export class AcpManager {
     record.modesExplicit = explicitModes !== null
     record.modes = explicitModes ?? modesFromConfigOptions(record.configOptions)
     if (record.modes !== null && record.modes !== undefined) {
+      record.currentModeId = record.modes.currentModeId
+    }
+    record.connected = true
+    record.connectedRuntimeId = runtime.id
+    runtime.sessions.add(record.acpSessionId)
+
+    // Apply the backend's configured default mode for newly attached sessions.
+    // A missing, unsupported, or rejected default mode never aborts attachment.
+    if (agentCfg.defaultMode !== undefined) {
+      if (record.modes === null || record.modes === undefined) {
+        this.#note(record, `defaultMode "${agentCfg.defaultMode}" skipped: this agent did not advertise modes`)
+      } else {
+        const desiredModeId = agentCfg.defaultMode
+        const available = Array.isArray(record.modes.availableModes) ? record.modes.availableModes : []
+        const supported = available.length === 0 || available.some(mode => mode.id === desiredModeId)
+        if (!supported) {
+          this.#logger?.warn?.(`acp-client: configured defaultMode "${desiredModeId}" is not offered by "${agentCfg.name}"; keeping "${record.currentModeId}"`)
+          this.#note(record, `defaultMode "${desiredModeId}" is not offered by this agent; keeping "${record.currentModeId}"`)
+        } else if (desiredModeId !== record.currentModeId) {
+          try {
+            const how = await this.#applyMode(record, runtime, desiredModeId)
+            if (how === 'fallback') {
+              this.#note(record, `defaultMode applied via config option: ${desiredModeId}`)
+            } else {
+              this.#note(record, `defaultMode applied: ${desiredModeId}`)
+            }
+            if (record.modesExplicit === false) {
+              record.modes = modesFromConfigOptions(record.configOptions) ?? record.modes
+            }
+            record.currentModeId = desiredModeId
+            if (record.modes !== null && record.modes !== undefined) record.modes.currentModeId = desiredModeId
+            this.#syncModeOption(record, desiredModeId)
+          } catch (error) {
+            this.#logger?.warn?.(`acp-client: failed to apply defaultMode "${desiredModeId}" for "${agentCfg.name}": ${error?.message ?? error}`)
+            this.#note(record, `failed to apply defaultMode "${desiredModeId}": ${error?.message ?? error}`)
+          }
+        }
+      }
+    }
+
+    if (record.modes !== null && record.modes !== undefined) {
       mapping.modes = record.modes
       mapping.modesExplicit = record.modesExplicit
-      record.currentModeId = record.modes.currentModeId
       mapping.currentModeId = record.currentModeId
     }
     // Record the configuration this session starts with, so a later host
     // restart can put the same model/effort/mode back before the first prompt.
     record.selections = selectionsFromConfigOptions(record.configOptions)
+    const modeOption = this.#modeOption(record)
+    if (modeOption !== undefined && typeof record.currentModeId === 'string' && record.currentModeId !== '') {
+      record.selections = { ...(record.selections ?? {}), [modeOption.id]: { value: record.currentModeId } }
+    }
     this.#writeModelSelection(record)
-    record.connected = true
-    record.connectedRuntimeId = runtime.id
-    runtime.sessions.add(record.acpSessionId)
     mapping.configOptions = record.configOptions
     mapping.modelLabel = record.currentModelLabel
     mapping.updatedAt = Date.now()
@@ -1130,11 +1269,13 @@ export class AcpManager {
         ?? null
     const capabilities = this.#effectiveCapabilities(mapping)
     const imageLimits = this.imageLimits()
+    const agentCfg = this.#agents.find(agent => agent.id === mapping.backendId)
     return {
       attached: true,
       sessionId,
       backendId: mapping.backendId,
-      backendName: this.#agents.find(agent => agent.id === mapping.backendId)?.name ?? mapping.backendId,
+      backendName: agentCfg?.name ?? mapping.backendId,
+      defaultMode: agentCfg?.defaultMode ?? null,
       acpSessionId: mapping.acpSessionId,
       cwd: mapping.cwd,
       status: record?.status ?? 'idle',

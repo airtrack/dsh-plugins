@@ -289,7 +289,10 @@ export function apply(ctx, config = {}) {
         const body = method === 'POST' || method === 'PUT' ? await readJsonBody(webRequest) : {}
         switch (`${method} ${route}`) {
           case 'GET /config':
-            result = await endpoint(async () => ({ ok: true, ...manager.configView() }))
+            result = await endpoint(async () => {
+              await manager.syncMappings()
+              return { ok: true, ...manager.configView() }
+            })
             break
           case 'PUT /config':
             result = await endpoint(async () => ({ ok: true, ...await manager.saveConfig(body.agents) }))
@@ -354,6 +357,15 @@ export function apply(ctx, config = {}) {
             result = await endpoint(async () => ({
               ok: true,
               ...await manager.setMode(String(body.sessionId ?? ''), String(body.modeId ?? '')),
+            }))
+            break
+          case 'POST /default-mode':
+            result = await endpoint(async () => ({
+              ok: true,
+              ...await manager.setDefaultMode(
+                String(body.backendId ?? ''),
+                body.modeId,
+              ),
             }))
             break
           case 'POST /permission':

@@ -46,6 +46,9 @@ window.__ModuleLoader__.load({
       'composer.model': 'Model',
       'composer.effort': 'Reasoning',
       'composer.mode': 'Mode',
+      'composer.modeDefault': ' · default',
+      'composer.modeSetDefault': 'Use “{name}” for new sessions',
+      'composer.modeClearDefault': 'Clear default mode ({name})',
       'composer.option': 'Option',
       'composer.plan': 'Plan',
       'composer.commands': 'Commands',
@@ -113,6 +116,11 @@ window.__ModuleLoader__.load({
       'settings.command': 'Command',
       'settings.args': 'Arguments, one per line',
       'settings.env': 'Environment (JSON object)',
+      'settings.defaultMode': 'Default mode for new sessions',
+      'settings.defaultModeAgent': 'Follow agent default',
+      'settings.defaultModePlaceholder': 'Mode id (leave empty for agent default)',
+      'settings.defaultModeCustom': '{id} (custom)',
+      'settings.defaultModeHint': 'Applied automatically when attaching a new session. You can also set or clear it from the mode menu in any ACP session.',
       'settings.enabled': 'Enabled',
       'settings.configPath': 'Configuration file: {path}',
       'settings.help': 'The command runs from the harness process, so use an absolute path (or set PATH in the environment) when the app cannot see your shell tools. Agents that need a login usually read an API-key environment variable; put it here. Environment values are stored in the file above with owner-only permissions and are shown only in this editor.',
@@ -161,6 +169,9 @@ window.__ModuleLoader__.load({
       'composer.model': '模型',
       'composer.effort': '推理',
       'composer.mode': '模式',
+      'composer.modeDefault': ' · 默认',
+      'composer.modeSetDefault': '将“{name}”设为新建会话默认',
+      'composer.modeClearDefault': '取消新建默认模式（{name}）',
       'composer.option': '选项',
       'composer.plan': '计划',
       'composer.commands': '命令',
@@ -228,6 +239,11 @@ window.__ModuleLoader__.load({
       'settings.command': '命令',
       'settings.args': '参数，每行一个',
       'settings.env': '环境变量（JSON 对象）',
+      'settings.defaultMode': '新建会话默认模式',
+      'settings.defaultModeAgent': '跟随 Agent 默认',
+      'settings.defaultModePlaceholder': '模式 ID（留空则跟随 Agent 默认）',
+      'settings.defaultModeCustom': '{id}（自定义）',
+      'settings.defaultModeHint': '新建 ACP 会话时自动切换到该模式；也可以在任意 ACP 会话的模式菜单中一键设置或取消。',
       'settings.enabled': '启用',
       'settings.configPath': '配置文件：{path}',
       'settings.help': '命令由 Harness 进程执行，因此当应用看不到你的 shell 工具时请使用绝对路径（或在环境变量里补 PATH）。需要登录的 Agent 通常读取 API Key 环境变量，填在这里即可。环境变量保存在上面的文件中，仅所有者可读写，并且只在这个编辑器里显示。',
@@ -421,6 +437,15 @@ window.__ModuleLoader__.load({
           try {
             const payload = await api('/sessions')
             this.backends = Array.isArray(payload.backends) ? payload.backends : []
+            const backendDefaults = new Map(this.backends.map(entry => [entry.id, entry.defaultMode ?? null]))
+            for (const [id, cached] of this.states) {
+              if (cached?.backendId === undefined || !backendDefaults.has(cached.backendId)) continue
+              const nextDefault = backendDefaults.get(cached.backendId)
+              if ((cached.defaultMode ?? null) !== nextDefault) {
+                this.states.set(id, { ...cached, defaultMode: nextDefault })
+                this.bumpSession(id)
+              }
+            }
             this.sessionsLoaded = true
             this.lastSessionsError = undefined
             const previous = this.sessions
@@ -590,6 +615,28 @@ window.__ModuleLoader__.load({
             currentModeId: payload.currentModeId ?? modeId,
           })
         }
+        return payload
+      },
+      async setDefaultMode(backendId, modeId) {
+        const payload = await api('/default-mode', { method: 'POST', body: { backendId, modeId } })
+        const nextDefault = payload.defaultMode ?? null
+        let backendsChanged = false
+        this.backends = this.backends.map(entry => {
+          if (entry.id !== backendId) return entry
+          if ((entry.defaultMode ?? null) === nextDefault) return entry
+          backendsChanged = true
+          const updated = { ...entry }
+          if (nextDefault === null) delete updated.defaultMode
+          else updated.defaultMode = nextDefault
+          return updated
+        })
+        for (const [id, state] of this.states) {
+          if (state?.backendId !== backendId) continue
+          if ((state.defaultMode ?? null) === nextDefault) continue
+          this.states.set(id, { ...state, defaultMode: nextDefault })
+          this.bumpSession(id)
+        }
+        if (backendsChanged) this.bump()
         return payload
       },
       async answerPermission(sessionId, permissionId, optionId) {
@@ -982,6 +1029,7 @@ window.__ModuleLoader__.load({
 .acp-menu-item:disabled { opacity: .5; cursor: default; }
 .acp-menu-check { flex: none; margin-left: auto; color: var(--dsw-alias-label-primary, inherit); }
 .acp-menu-group { padding: 6px 8px 2px; font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-tertiary, inherit); }
+.acp-menu-sep { height: 1px; margin: 4px 6px; background: var(--dsw-alias-border-l1, rgba(128,128,128,.2)); }
 .acp-menu-error { padding: 6px 8px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-error-primary, #e5544b); white-space: pre-wrap; }
 .acp-anchor { position: relative; display: inline-flex; min-width: 0; }
 .acp-plan-row {
@@ -1995,7 +2043,7 @@ window.__ModuleLoader__.load({
             emptyMessage !== undefined ? h('div', { className: 'acp-menu-hint' }, emptyMessage) : null,
             ...items.map((entry, idx) => {
               if (entry.type === 'label') return h('div', { key: entry.id ?? `lbl-${idx}`, className: 'acp-menu-group' }, entry.text)
-              if (entry.type === 'separator') return null
+              if (entry.type === 'separator') return h('div', { key: entry.id ?? `sep-${idx}`, className: 'acp-menu-sep', role: 'separator' })
               const isSelected = entry.id === selectedId || (Array.isArray(selectedIds) && selectedIds.includes(entry.id))
               return h('button', {
                 key: entry.id,
@@ -2292,7 +2340,7 @@ window.__ModuleLoader__.load({
     }
 
     /** ACP session modes as the native select chip on the toolbar's left. */
-    function ModeChip({ modes, currentModeId, t, sessionId, onError, keepFocus }) {
+    function ModeChip({ modes, currentModeId, defaultMode, backendId, t, sessionId, onError, keepFocus }) {
       const [open, setOpen] = React.useState(false)
       const [align, setAlign] = React.useState('right')
       const anchor = React.useRef(null)
@@ -2301,8 +2349,29 @@ window.__ModuleLoader__.load({
         ?? available.find(mode => mode.id === modes?.currentModeId)
         ?? available[0]
       if (current === undefined) return null
-      const choose = async (modeId) => {
+      const normalizedDefault = typeof defaultMode === 'string' && defaultMode !== '' ? defaultMode : null
+      const isCurrentDefault = normalizedDefault === current.id
+      const canSetDefault = typeof backendId === 'string' && backendId !== ''
+      const choose = async (entryId) => {
         setOpen(false)
+        if (entryId === 'action:set-default') {
+          try {
+            await store.setDefaultMode(backendId, current.id)
+          } catch (error) {
+            onError?.(error?.message ?? String(error))
+          }
+          return
+        }
+        if (entryId === 'action:clear-default') {
+          try {
+            await store.setDefaultMode(backendId, null)
+          } catch (error) {
+            onError?.(error?.message ?? String(error))
+          }
+          return
+        }
+        if (!entryId.startsWith('mode:')) return
+        const modeId = entryId.slice('mode:'.length)
         if (modeId === current.id) return
         try {
           await store.setMode(sessionId, modeId)
@@ -2310,14 +2379,26 @@ window.__ModuleLoader__.load({
           onError?.(error?.message ?? String(error))
         }
       }
+      const items = available.map(mode => ({
+        id: `mode:${mode.id}`,
+        label: mode.id === normalizedDefault
+          ? `${mode.name}${t('composer.modeDefault')}`
+          : mode.name,
+      }))
+      if (canSetDefault) {
+        items.push({ type: 'separator', id: 'sep:default' })
+        items.push(isCurrentDefault
+          ? { id: 'action:clear-default', label: t('composer.modeClearDefault', { name: current.name }) }
+          : { id: 'action:set-default', label: t('composer.modeSetDefault', { name: current.name }) })
+      }
       return h(PopupMenu, {
         open,
         onClose: () => setOpen(false),
         align,
         side: 'top',
         title: t('composer.mode'),
-        items: available.map(mode => ({ id: mode.id, label: mode.name })),
-        selectedId: current.id,
+        items,
+        selectedId: `mode:${current.id}`,
         onSelect: id => { void choose(id) },
         anchor: h('button', {
           ref: anchor,
@@ -2701,7 +2782,11 @@ window.__ModuleLoader__.load({
         if (state?.running !== true) setStopping(false)
       }, [state?.running])
 
+      const backendId = state?.backendId ?? props.matched?.backendId
       const backendName = props.matched?.backendName ?? state?.backendName ?? 'ACP'
+      const defaultMode = state?.defaultMode !== undefined
+        ? state.defaultMode
+        : (store.backends.find(entry => entry.id === backendId)?.defaultMode ?? null)
       const running = state?.running === true
       const connected = state?.status !== 'error'
       const attached = state?.attached === true
@@ -3081,7 +3166,7 @@ window.__ModuleLoader__.load({
               commands.length > 0
                 ? h(CommandsButton, { commands, t, keepFocus, onInsert: insertCommand })
                 : null,
-              h(ModeChip, { modes, currentModeId, t, sessionId, onError: setLocalError, keepFocus }))
+              h(ModeChip, { modes, currentModeId, defaultMode, backendId, t, sessionId, onError: setLocalError, keepFocus }))
             : null,
           h('div', { className: 'acp-trailing' },
             h(PopupMenu, {
@@ -3322,7 +3407,7 @@ window.__ModuleLoader__.load({
 
     // ------------------------------------------------------------------ settings
 
-    function AgentRow({ agent, index, onChange, onRemove, onTest, testing, result, t }) {
+    function AgentRow({ agent, index, knownModes, onChange, onRemove, onTest, testing, result, t }) {
       const set = patch => onChange(index, { ...agent, ...patch })
       const [argsDraft, setArgsDraft] = React.useState((agent.args ?? []).join('\n'))
       React.useEffect(() => { setArgsDraft((agent.args ?? []).join('\n')) }, [agent.id])
@@ -3330,6 +3415,9 @@ window.__ModuleLoader__.load({
       const [envDraft, setEnvDraft] = React.useState(envText)
       const [envError, setEnvError] = React.useState(undefined)
       React.useEffect(() => { setEnvDraft(envText); setEnvError(undefined) }, [envText])
+      const modes = Array.isArray(knownModes) ? knownModes : []
+      const configuredMode = typeof agent.defaultMode === 'string' ? agent.defaultMode.trim() : ''
+      const hasCustomMode = configuredMode !== '' && !modes.some(mode => mode.id === configuredMode)
       const commitEnv = (text) => {
         setEnvDraft(text)
         try {
@@ -3376,6 +3464,34 @@ window.__ModuleLoader__.load({
               set({ args: text.split('\n').map(line => line.trim()).filter(line => line !== '') })
             },
           })),
+        h('div', { className: 'acp-field' },
+          h('label', null, t('settings.defaultMode')),
+          modes.length > 0
+            ? h('select', {
+              className: 'acp-input',
+              'aria-label': t('settings.defaultMode'),
+              value: configuredMode,
+              onChange: event => {
+                const value = event.target.value
+                set({ defaultMode: value === '' ? undefined : value })
+              },
+            },
+            h('option', { value: '' }, t('settings.defaultModeAgent')),
+            ...modes.map(mode => h('option', { key: mode.id, value: mode.id }, mode.name)),
+            hasCustomMode
+              ? h('option', { value: configuredMode }, t('settings.defaultModeCustom', { id: configuredMode }))
+              : null)
+            : h(NativeInput, {
+              value: agent.defaultMode ?? '',
+              placeholder: t('settings.defaultModePlaceholder'),
+              'aria-label': t('settings.defaultMode'),
+              spellCheck: false,
+              onChange: event => {
+                const value = event.target.value
+                set({ defaultMode: value === '' ? undefined : value })
+              },
+            }),
+          h('div', { className: 'acp-muted' }, t('settings.defaultModeHint'))),
         h('div', { className: 'acp-field' },
           h('label', null, t('settings.env')),
           h('textarea', {
@@ -3429,6 +3545,7 @@ window.__ModuleLoader__.load({
         setStatus(undefined)
         try {
           const payload = await api('/config', { method: 'PUT', body: { agents } })
+          setConfig(payload)
           setAgents(payload.agents)
           setStatus(t('settings.saved'))
           await store.refreshSessions().catch(() => {})
@@ -3464,6 +3581,7 @@ window.__ModuleLoader__.load({
             key: `${agent.id}-${index}`,
             agent,
             index,
+            knownModes: config?.knownModes?.[agent.id] ?? [],
             t,
             testing: testing[index] === true,
             result: results[index],
