@@ -1524,8 +1524,19 @@ app.connect(stream)
     const popupNode6 = findNode(pickerInst6.lastTree, n => typeof n.type === 'function' && n.type.name === 'PopupMenu')
     const popupInst6 = popupNode6 === undefined ? undefined : c6.reactHarness.mount(popupNode6.type, popupNode6.props)
     const pickerMenuChild = popupInst6 === undefined ? undefined : findNode(popupInst6.lastTree, n => n.type === P.Menu)
+    const pickerAnchor6 = popupNode6?.props?.anchor
+    const pickerFull6 = findNode(pickerAnchor6, n => n.props?.className?.includes('acp-chip-picker-full'))
+    const pickerShort6 = findNode(pickerAnchor6, n => n.props?.className?.includes('acp-chip-picker-short'))
     check('BackendPicker delegates menu to portaled ui-primitives Menu',
       pickerMenuChild !== undefined && pickerMenuChild.props.portal === true && pickerMenuChild.props.align === 'end')
+    check('BackendPicker provides compact label + narrow-container CSS rule',
+      pickerAnchor6?.props?.className === 'acp-chip acp-chip-picker'
+        && pickerAnchor6?.props?.['aria-label'] === 'picker.label'
+        && pickerFull6?.props?.children?.[0] === 'picker.label'
+        && pickerShort6?.props?.children?.[0] === 'picker.shortLabel'
+        && pickerShort6?.props?.['aria-hidden'] === true
+        && c6.styles[0].textContent.includes('.acp-chip-picker-full { display: none; }')
+        && c6.styles[0].textContent.includes('.acp-chip-picker-short { display: inline; }'))
     popupInst6?.unmount()
 
     // Viewing blank-s6 and attaching it via refreshSessions re-elects chain
@@ -1815,6 +1826,583 @@ app.connect(stream)
     comp7.unmount()
   } finally {
     c7.cleanup()
+  }
+
+  // ===========================================================================
+  // 8. Step boundaries, live-stream rebaseline guard & prepend scroll guard
+  // ===========================================================================
+  console.log('8. step boundaries, live-stream rebaseline guard & mobile prepend scroll guard')
+  {
+    const stepAgentPath = join(work, 'step-boundary-agent.mjs')
+    await writeFile(stepAgentPath, `
+import { Readable, Writable } from 'node:stream'
+import { agent, ndJsonStream } from ${JSON.stringify(ACP_SDK_URL)}
+const stream = ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin))
+const app = agent({ name: 'step-boundary-agent' })
+const send = (client, sessionId, update) => client.notify('session/update', { sessionId, update })
+app.onRequest('initialize', () => ({
+  protocolVersion: 1,
+  agentCapabilities: { loadSession: false, sessionCapabilities: {} },
+}))
+app.onRequest('session/new', ({ params }) => ({
+  sessionId: 'step-boundary-acp-1',
+  configOptions: [],
+  modes: null,
+  cwd: params.cwd,
+}))
+app.onRequest('session/prompt', async ({ params, client }) => {
+  const promptText = (params.prompt ?? []).map(b => b.text ?? '').join('')
+  if (promptText.includes('consecutive-tools')) {
+    await send(client, params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checking files...' } })
+    await send(client, params.sessionId, { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'Read a.ts', kind: 'read', status: 'in_progress', rawInput: { file_path: 'a.ts' } })
+    await send(client, params.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'ok1' } }] })
+    // Second tool immediately without intervening text
+    await send(client, params.sessionId, { sessionUpdate: 'tool_call', toolCallId: 't2', title: 'Read b.ts', kind: 'read', status: 'in_progress', rawInput: { file_path: 'b.ts' } })
+    await send(client, params.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 't2', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'ok2' } }] })
+    await send(client, params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'All checked.' } })
+    return { stopReason: 'end_turn' }
+  }
+  // Open tool held across a second text segment, then settled before a final step
+  await send(client, params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Starting bg...' } })
+  await send(client, params.sessionId, { sessionUpdate: 'tool_call', toolCallId: 'bg1', title: 'Run test', kind: 'execute', status: 'in_progress', rawInput: { command: 'npm test' } })
+  await send(client, params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Still running...' } })
+  await send(client, params.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'bg1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'passed' } }] })
+  await send(client, params.sessionId, { sessionUpdate: 'tool_call', toolCallId: 't3', title: 'Read c.ts', kind: 'read', status: 'in_progress', rawInput: { file_path: 'c.ts' } })
+  await send(client, params.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 't3', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'ok3' } }] })
+  await send(client, params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Final summary.' } })
+  return { stopReason: 'end_turn' }
+})
+app.onRequest('session/close', () => ({}))
+app.connect(stream)
+`)
+
+    const stepDir = await mkdtemp(join(tmpdir(), 'acp-step-dir-'))
+    const liveFrames = []
+    const h8 = makeHarnessContext(work)
+    h8.ctx.emit = (name, payload) => {
+      if (name === 'agent/assistant-stream') liveFrames.push(payload.frame)
+    }
+    const s8Id = 'sess-step-boundaries'
+    h8.makeSession(s8Id)
+    const m8 = new AcpManager(h8.ctx, { dir: stepDir, logger: h8.logger })
+    try {
+      await m8.load()
+      await m8.saveConfig([{
+        id: 'step-agent',
+        name: 'Step Agent',
+        command: NODE,
+        args: [stepAgentPath],
+        env: {},
+        enabled: true,
+      }])
+      await m8.attach(s8Id, 'step-agent')
+
+      await m8.prompt(s8Id, 'consecutive-tools')
+      await waitUntil(() => !m8.stateView(s8Id).running)
+      const turn1Events = h8.events.get(s8Id)
+      const t1Assistants = turn1Events.filter(e => e.type === 'assistant/message')
+      const t1StepEnds = turn1Events.filter(e => e.type === 'step/end')
+      const t1Call1 = turn1Events.find(e => e.type === 'tool/call' && e.data.callId === 't1')
+      const t1Call2 = turn1Events.find(e => e.type === 'tool/call' && e.data.callId === 't2')
+      const t1StepsUnique = new Set(t1Assistants.map(e => `${e.data.turn}:${e.data.step}`)).size === t1Assistants.length
+      check('consecutive sequential tool calls close prior step and use distinct (turn, step) coordinates',
+        t1Call1?.data.step === 1
+          && t1Call2?.data.step === 2
+          && t1Assistants.length === 3
+          && t1StepsUnique
+          && t1StepEnds.length === 3,
+        JSON.stringify({ steps: t1Assistants.map(e => e.data.step), stepEnds: t1StepEnds.map(e => e.data.step) }))
+
+      // Turn 2: secondary text while open tool holds step 1 must not emit a duplicate live start frame
+      const framesBeforeT2 = liveFrames.length
+      const eventsBeforeT2 = turn1Events.length
+      await m8.prompt(s8Id, 'bg-then-final')
+      await waitUntil(() => !m8.stateView(s8Id).running)
+      const turn2Events = turn1Events.slice(eventsBeforeT2)
+      const turn2Frames = liveFrames.slice(framesBeforeT2)
+      const turn2Starts = turn2Frames.filter(f => f.type === 'start')
+      const turn2StartSteps = turn2Starts.map(f => `${f.turn}:${f.step}`)
+      const noDuplicateStartStep = new Set(turn2StartSteps).size === turn2StartSteps.length
+      const turn2FinalMsg = turn2Events.filter(e => e.type === 'assistant/message').at(-1)
+      const turn2FinalText = (turn2FinalMsg?.data.message?.content ?? []).filter(b => b.type === 'text').map(b => b.text).join('')
+      check('open-tool shared step skips conflicting secondary live start frame and resumes live streaming in later step',
+        noDuplicateStartStep
+          && turn2StartSteps.includes('2:1')
+          && turn2StartSteps.includes('2:3')
+          && turn2FinalText === 'Final summary.',
+        JSON.stringify({ startSteps: turn2StartSteps, finalText: turn2FinalText }))
+    } finally {
+      await m8.dispose()
+      await rm(stepDir, { recursive: true, force: true })
+    }
+
+    // Client-side prepend scroll guard & mobile detection
+    const prevMutationObserver = globalThis.MutationObserver
+    const prevResizeObserver = globalThis.ResizeObserver
+    const prevRaf = globalThis.requestAnimationFrame
+    const prevCancelRaf = globalThis.cancelAnimationFrame
+    const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    const observers = []
+    const resizeObservers = []
+    let rafId = 0
+    const rafQueue = new Map()
+    class FakeMutationObserver {
+      constructor(cb) {
+        this.cb = cb
+        this.targets = []
+        observers.push(this)
+      }
+      observe(target, opts) { this.targets.push({ target, opts }) }
+      disconnect() { this.targets = [] }
+      trigger(records) { this.cb(records, this) }
+    }
+    class FakeResizeObserver {
+      constructor(cb) {
+        this.cb = cb
+        this.targets = []
+        resizeObservers.push(this)
+      }
+      observe(target) { this.targets.push(target) }
+      disconnect() { this.targets = [] }
+      trigger() { if (this.targets.length > 0) this.cb([], this) }
+    }
+    globalThis.MutationObserver = FakeMutationObserver
+    globalThis.ResizeObserver = FakeResizeObserver
+    globalThis.requestAnimationFrame = (cb) => {
+      const id = ++rafId
+      rafQueue.set(id, cb)
+      return id
+    }
+    globalThis.cancelAnimationFrame = (id) => { rafQueue.delete(id) }
+    const flushRaf = () => {
+      const entries = [...rafQueue.entries()]
+      rafQueue.clear()
+      for (const [, cb] of entries) cb()
+    }
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { userAgent: 'Mozilla/5.0 (Linux; HarmonyOS 5.0)', platform: '', maxTouchPoints: 5 },
+    })
+
+    const c8 = await mountClientBundle(async (url) => {
+      if (String(url).endsWith('/sessions')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ok: true,
+              sessions: {
+                'sess-scroll': { backendId: 'agy', backendName: 'Antigravity', status: 'idle', running: false, lastTurn: null },
+              },
+              backends: [{ id: 'agy', name: 'Antigravity' }],
+            }
+          },
+        }
+      }
+      if (String(url).includes('/state?')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ok: true,
+              state: {
+                attached: true,
+                sessionId: 'sess-scroll',
+                backendId: 'agy',
+                backendName: 'Antigravity',
+                running: false,
+                status: 'idle',
+              },
+            }
+          },
+        }
+      }
+      throw new Error(`unexpected fetch: ${url}`)
+    }, { primitives: P })
+
+    try {
+      const Composer8 = c8.slotEntries.get('conversation.composer')[0].component
+      const makeRow = (key, height, { hidden = false, kind = 'assistant-step', groupKey, innerRows } = {}) => {
+        const attrs = new Map([
+          ['data-chat-flow-key', key],
+          ['data-chat-anchor-key', groupKey ? `group:${groupKey}` : key],
+          ['data-chat-node-key', key],
+          ['data-chat-flow-kind', kind],
+        ])
+        if (hidden) attrs.set('hidden', 'until-found')
+        if (groupKey) attrs.set('data-chat-group-key', groupKey)
+        const content = innerRows === undefined ? null : {
+          children: innerRows,
+          hasAttribute: name => name === 'data-step-process-content' || name === 'data-chat-flow',
+        }
+        const body = content === null ? null : {
+          scrollHeight: 0,
+          clientHeight: 0,
+          isConnected: true,
+          hasAttribute: name => name === 'data-step-process-body',
+          getBoundingClientRect: () => ({ top: row.docTop - scroller.scrollTop, bottom: row.docTop - scroller.scrollTop + row.height, height: row.height }),
+          querySelector: sel => sel === '[data-step-process-content]' ? content : null,
+        }
+        const row = {
+          key,
+          height,
+          docTop: 0,
+          content,
+          body,
+          hasAttribute: name => attrs.has(name),
+          getAttribute: name => attrs.get(name) ?? null,
+          querySelector: sel => sel === '[data-step-process-body]' ? body : null,
+          getBoundingClientRect() {
+            const h = hidden ? 0 : this.height
+            const top = this.docTop - scroller.scrollTop
+            return { top, bottom: top + h, height: h }
+          },
+        }
+        return row
+      }
+
+      const scrollerListeners = new Map()
+      let followingTail = false
+      let busyTurnNav = false
+      const flow = {
+        isConnected: true,
+        children: [],
+        hasAttribute: name => name === 'data-slot',
+        getAttribute: name => name === 'data-slot' ? 'conversation.chat.flow' : null,
+        closest: () => null,
+        parentElement: null,
+        contains(node) {
+          for (const child of this.children) {
+            if (child === node) return true
+            if (child.content?.children?.includes(node)) return true
+          }
+          return false
+        },
+      }
+      const overflowHistory = []
+      let overflowYValue = ''
+      const scroller = {
+        scrollTop: 0,
+        scrollHeight: 1000,
+        clientHeight: 800,
+        offsetHeight: 800,
+        style: {
+          get overflowY() { return overflowYValue },
+          set overflowY(v) { overflowYValue = v; overflowHistory.push(v) },
+        },
+        getBoundingClientRect: () => ({ top: 0, bottom: 800, height: 800 }),
+        addEventListener(type, fn) {
+          if (!scrollerListeners.has(type)) scrollerListeners.set(type, new Set())
+          scrollerListeners.get(type).add(fn)
+        },
+        removeEventListener(type, fn) { scrollerListeners.get(type)?.delete(fn) },
+        querySelector(sel) {
+          if (sel === '[data-slot="conversation.chat.flow"]') return flow
+          if (sel === '[data-chat-following-tail]') return followingTail ? {} : null
+          if (sel === 'nav [aria-busy="true"]') return busyTurnNav ? {} : null
+          return null
+        },
+      }
+      const emitScrollerEvent = (type, event = { type }) => {
+        for (const fn of scrollerListeners.get(type) ?? []) fn(event)
+      }
+      const layoutFlow = () => {
+        let y = 40
+        for (const row of flow.children) {
+          row.docTop = y
+          if (row.content !== null) {
+            let innerY = y + 28
+            for (const inner of row.content.children) {
+              inner.docTop = innerY
+              if (!inner.hasAttribute('hidden')) innerY += inner.height
+            }
+            row.height = innerY - y
+            row.body.scrollHeight = row.height - 28
+            row.body.clientHeight = row.height - 28
+          }
+          if (!row.hasAttribute('hidden')) y += row.height
+        }
+        scroller.scrollHeight = Math.max(scroller.clientHeight, y + 120)
+      }
+
+      const rootEl = { closest: sel => sel === '[data-conversation-scroll]' ? scroller : null }
+      let focusCalls = 0
+      const comp8 = c8.reactHarness.mount(Composer8, {
+        sessionId: 'sess-scroll',
+        matched: { backendId: 'agy', backendName: 'Antigravity' },
+        t: k => k,
+      })
+      const rootRefSlot = comp8.lastTree.props.ref
+      const findTa = (n) => {
+        if (!n || typeof n !== 'object') return undefined
+        if (Array.isArray(n)) { for (const x of n) { const h = findTa(x); if (h) return h } return undefined }
+        if (n.type === 'textarea') return n
+        const kids = Array.isArray(n.props?.children) ? n.props.children : [n.props?.children]
+        for (const k of kids) { const h = findTa(k); if (h) return h }
+        return undefined
+      }
+      const taNode = findTa(comp8.lastTree)
+      if (taNode?.props?.ref) taNode.props.ref.current = { style: {}, scrollHeight: 36, focus: () => { focusCalls += 1 } }
+      rootRefSlot.current = rootEl
+      comp8.unmount()
+      const origUseRef = c8.reactHarness.React.useRef
+      let refCall = 0
+      c8.reactHarness.React.useRef = (initial) => {
+        const ref = origUseRef(initial)
+        refCall += 1
+        if (refCall === 1) ref.current = rootEl
+        if (refCall === 2) ref.current = { style: {}, scrollHeight: 36, focus: () => { focusCalls += 1 } }
+        return ref
+      }
+      observers.length = 0
+      const comp8Live = c8.reactHarness.mount(Composer8, {
+        sessionId: 'sess-scroll',
+        matched: { backendId: 'agy', backendName: 'Antigravity' },
+        t: k => k,
+      })
+      c8.reactHarness.React.useRef = origUseRef
+      await new Promise(resolve => setTimeout(resolve, 20))
+
+      check('HarmonyOS mobile UA suppresses automatic textarea focus on AcpComposer', focusCalls === 0, `focusCalls=${focusCalls}`)
+
+      const flowObs = observers.find(o => o.targets.some(t => t.target === flow))
+      check('AcpComposer attaches subtree childList MutationObserver to chat flow',
+        flowObs !== undefined && flowObs.targets.some(t => t.target === flow && t.opts?.subtree === true))
+
+      // Helper to reset existing 2 turns
+      const resetWindow = (initialScrollTop) => {
+        rafQueue.clear()
+        resizeObservers.length = 0
+        overflowHistory.length = 0
+        followingTail = false
+        busyTurnNav = false
+        flow.children = [
+          makeRow('t19-u', 60, { kind: 'user' }),
+          makeRow('t19-tools', 500, { hidden: true }),
+          makeRow('t19-a', 240),
+          makeRow('t20-u', 60, { kind: 'user' }),
+          makeRow('t20-a', 700),
+        ]
+        layoutFlow()
+        scroller.scrollTop = initialScrollTop
+        emitScrollerEvent('scroll')
+      }
+
+      // Case A: Uncompensated prepend at scrollTop = 0 (Chrome native-mode zero suppression)
+      resetWindow(0)
+      const oldHidden = makeRow('old-hidden', 400, { hidden: true })
+      const oldRowsA = [oldHidden, makeRow('t17-u', 60, { kind: 'user' }), makeRow('t17-a', 1140), makeRow('t18-u', 60, { kind: 'user' }), makeRow('t18-a', 1140)]
+      flow.children = [...oldRowsA, ...flow.children]
+      layoutFlow()
+      flowObs.trigger([{ target: flow, addedNodes: oldRowsA, removedNodes: [] }])
+      check('compensates uncompensated prepend at scrollTop=0 while skipping hidden rows',
+        scroller.scrollTop === 2400, `scrollTop=${scroller.scrollTop}`)
+
+      // Case B: Uncompensated prepend at scrollTop = 200 (iOS Safari onIntent drop / Chrome margin suppression)
+      resetWindow(200)
+      const oldRowsB = [makeRow('t17-u', 60, { kind: 'user' }), makeRow('t17-a', 1940)]
+      flow.children = [...oldRowsB, ...flow.children]
+      layoutFlow()
+      flowObs.trigger([{ target: flow, addedNodes: oldRowsB, removedNodes: [] }])
+      check('compensates uncompensated prepend at non-zero scrollTop (iOS Safari / margin suppression)',
+        scroller.scrollTop === 2200, `scrollTop=${scroller.scrollTop}`)
+
+      // Case C: Already compensated by ui-chat or overflow-anchor -> NO double compensation
+      resetWindow(200)
+      const oldRowsC = [makeRow('t17-u', 60, { kind: 'user' }), makeRow('t17-a', 1940)]
+      flow.children = [...oldRowsC, ...flow.children]
+      layoutFlow()
+      scroller.scrollTop = 2200
+      flowObs.trigger([{ target: flow, addedNodes: oldRowsC, removedNodes: [] }])
+      check('does not double-compensate when ui-chat or overflow-anchor already adjusted scrollTop',
+        scroller.scrollTop === 2200, `scrollTop=${scroller.scrollTop}`)
+
+      // Case D: Following tail -> never touches scrollTop
+      resetWindow(200)
+      followingTail = true
+      const oldRowsD = [makeRow('t17-u', 60, { kind: 'user' }), makeRow('t17-a', 1940)]
+      flow.children = [...oldRowsD, ...flow.children]
+      layoutFlow()
+      flowObs.trigger([{ target: flow, addedNodes: oldRowsD, removedNodes: [] }])
+      check('skips compensation while following tail', scroller.scrollTop === 200, `scrollTop=${scroller.scrollTop}`)
+
+      // Case E: Active TurnNavigator jump -> never overrides explicit navigation
+      resetWindow(200)
+      busyTurnNav = true
+      const oldRowsE = [makeRow('t17-u', 60, { kind: 'user' }), makeRow('t17-a', 1940)]
+      flow.children = [...oldRowsE, ...flow.children]
+      layoutFlow()
+      scroller.scrollTop = 24
+      flowObs.trigger([{ target: flow, addedNodes: oldRowsE, removedNodes: [] }])
+      check('skips compensation during an active TurnNavigator jump', scroller.scrollTop === 24, `scrollTop=${scroller.scrollTop}`)
+
+      // Case F: True full window replacement (all previous anchors replaced with unrelated rows) -> never touches scrollTop
+      resetWindow(200)
+      const oldAll = [...flow.children]
+      const replRows = [makeRow('t50-u', 60, { kind: 'user' }), makeRow('t50-a', 1940)]
+      flow.children = replRows
+      layoutFlow()
+      flowObs.trigger([{ target: flow, addedNodes: replRows, removedNodes: oldAll }])
+      check('skips compensation on full window replacement with no surviving anchors',
+        scroller.scrollTop === 200, `scrollTop=${scroller.scrollTop}`)
+
+      // Case G: Tail append while scrolled up -> never touches scrollTop
+      resetWindow(100)
+      const tailRow = makeRow('t21-a', 1500)
+      flow.children = [...flow.children, tailRow]
+      layoutFlow()
+      flowObs.trigger([{ target: flow, addedNodes: [tailRow], removedNodes: [] }])
+      check('skips compensation on tail append while scrolled away', scroller.scrollTop === 100, `scrollTop=${scroller.scrollTop}`)
+
+      // Case H: Split-turn prepend with turn-process at top AND partial Chromium overflow-anchor (+1000 of +5000)
+      rafQueue.clear()
+      resizeObservers.length = 0
+      followingTail = false
+      busyTurnNav = false
+      const tp10 = makeRow('tp-10', 28, { kind: 'turn-process' })
+      const step15 = makeRow('step-10-15', 260)
+      const step16 = makeRow('step-10-16', 260)
+      const u11 = makeRow('u-11', 120, { kind: 'user' })
+      const a11 = makeRow('a-11', 450)
+      flow.children = [tp10, step15, step16, u11, a11]
+      layoutFlow()
+      scroller.scrollTop = 40
+      emitScrollerEvent('scroll')
+      const beforeTp = [makeRow('u-9', 100, { kind: 'user' }), makeRow('a-9', 800), makeRow('u-10', 100, { kind: 'user' })]
+      const afterTp = [makeRow('step-10-1', 2000), makeRow('step-10-2', 2000)]
+      flow.children = [...beforeTp, tp10, ...afterTp, step15, step16, u11, a11]
+      layoutFlow()
+      // Simulate Chromium partially anchoring onto tp-10 (+1000) while missing +4000 inserted below tp-10!
+      scroller.scrollTop = 1040
+      flowObs.trigger([
+        { target: flow, addedNodes: beforeTp, removedNodes: [] },
+        { target: flow, addedNodes: afterTp, removedNodes: [] },
+      ])
+      check('compensates remaining delta on split-turn prepend after partial turn-process anchoring',
+        scroller.scrollTop === 5040, `scrollTop=${scroller.scrollTop}`)
+
+      // Case I: Split-turn prepend where tp-10 moves & boundary group seat is replaced (removedNodes non-empty)
+      rafQueue.clear()
+      const oldGroup = makeRow('grp-old', 140, { kind: 'group', groupKey: 'grp-old' })
+      const s15i = makeRow('step-10-15', 260)
+      const u11i = makeRow('u-11', 120, { kind: 'user' })
+      const a11i = makeRow('a-11', 450)
+      flow.children = [tp10, oldGroup, s15i, u11i, a11i]
+      layoutFlow()
+      scroller.scrollTop = 220
+      emitScrollerEvent('scroll')
+      const preRowsI = [makeRow('u-9', 100, { kind: 'user' }), makeRow('a-9', 700), makeRow('u-10', 100, { kind: 'user' })]
+      const newGroup = makeRow('grp-new', 1640, { kind: 'group', groupKey: 'grp-new' })
+      flow.children = [...preRowsI, tp10, newGroup, s15i, u11i, a11i]
+      layoutFlow()
+      flowObs.trigger([
+        { target: flow, addedNodes: [...preRowsI, tp10, newGroup], removedNodes: [tp10, oldGroup] },
+      ])
+      // Net height added above s15i = (100+700+100) + (1640 - 140) = 2400 -> 220 + 2400 = 2620
+      check('compensates split-turn prepend even when turn-process moves and boundary group is replaced',
+        scroller.scrollTop === 2620, `scrollTop=${scroller.scrollTop}`)
+
+      // Case J: Subtree prepend inside an expanded uncapped ChatGroupSeat
+      rafQueue.clear()
+      const tool50 = makeRow('tool-50', 180, { kind: 'tool-call' })
+      const tool51 = makeRow('tool-51', 180, { kind: 'tool-call' })
+      const expGroup = makeRow('grp-10', 0, { kind: 'group', groupKey: 'grp-10', innerRows: [tool50, tool51] })
+      const final10 = makeRow('final-10', 400)
+      const final11 = makeRow('final-11', 500)
+      flow.children = [expGroup, final10, final11]
+      layoutFlow()
+      scroller.scrollTop = 100
+      emitScrollerEvent('scroll')
+      const olderTools = [makeRow('tool-1', 600, { kind: 'tool-call' }), makeRow('tool-2', 600, { kind: 'tool-call' })]
+      expGroup.content.children = [...olderTools, ...expGroup.content.children]
+      layoutFlow()
+      // Add compareDocumentPosition for nested child ordering
+      for (const t of olderTools) t.compareDocumentPosition = (other) => (other === tool50 || other === final10 ? 4 : 0)
+      flowObs.trigger([{ target: expGroup.content, addedNodes: olderTools, removedNodes: [] }])
+      check('compensates subtree prepend inside an expanded process group',
+        scroller.scrollTop === 1300, `scrollTop=${scroller.scrollTop}`)
+
+      // Case K: Post-prepend async layout growth above viewport (image/code block growing after commit)
+      resetWindow(150)
+      const imgRow = makeRow('t18-img', 200)
+      flow.children = [imgRow, ...flow.children]
+      layoutFlow()
+      flowObs.trigger([{ target: flow, addedNodes: [imgRow], removedNodes: [] }])
+      check('initial prepend compensates +200 before async growth', scroller.scrollTop === 350, `scrollTop=${scroller.scrollTop}`)
+      imgRow.height = 800
+      layoutFlow()
+      resizeObservers.at(-1)?.trigger()
+      check('post-prepend ResizeObserver compensates subsequent +600 async layout growth above anchor',
+        scroller.scrollTop === 950, `scrollTop=${scroller.scrollTop}`)
+
+      // Case L: Clicking a disclosure button cancels post-prepend ResizeObserver compensation
+      emitScrollerEvent('pointerdown', {
+        type: 'pointerdown',
+        target: { closest: sel => sel.includes('button') ? {} : null },
+      })
+      imgRow.height = 1400
+      layoutFlow()
+      resizeObservers.at(-1)?.trigger()
+      check('clicking an in-flow disclosure button cancels post-prepend ResizeObserver compensation',
+        scroller.scrollTop === 950, `scrollTop=${scroller.scrollTop}`)
+
+      // Case M: Compositor / iOS momentum-lock revert recovery on next rAF
+      resetWindow(200)
+      const oldRowsM = [makeRow('t17-u', 60, { kind: 'user' }), makeRow('t17-a', 1940)]
+      flow.children = [...oldRowsM, ...flow.children]
+      layoutFlow()
+      flowObs.trigger([{ target: flow, addedNodes: oldRowsM, removedNodes: [] }])
+      check('initial write moves scrollTop to 2200', scroller.scrollTop === 2200, `scrollTop=${scroller.scrollTop}`)
+      // Simulate iOS momentum lock snapping scrollTop back to 200 before rAF
+      scroller.scrollTop = 200
+      flushRaf()
+      check('rAF verifier detects compositor revert, breaks momentum lock, and restores scrollTop=2200',
+        scroller.scrollTop === 2200 && overflowHistory.includes('hidden') && scroller.style.overflowY === '',
+        `scrollTop=${scroller.scrollTop}, overflowHistory=${JSON.stringify(overflowHistory)}`)
+
+      // Case N: iOS PWA WKChildScrollView snaps back via scroll event AFTER ui-chat itself compensated
+      resetWindow(200)
+      const oldRowsN = [makeRow('t17-u', 60, { kind: 'user' }), makeRow('t17-a', 1940)]
+      flow.children = [...oldRowsN, ...flow.children]
+      layoutFlow()
+      // ui-chat already shifted scrollTop 200 -> 2200 in useLayoutEffect
+      scroller.scrollTop = 2200
+      flowObs.trigger([{ target: flow, addedNodes: oldRowsN, removedNodes: [] }])
+      // 2 frames later, iOS WKChildScrollView clamps scrollTop back to old maxScrollTop=500 and emits scroll
+      scroller.scrollTop = 500
+      emitScrollerEvent('scroll')
+      check('onScroll verifier catches iOS WKChildScrollView clamp/snap-back even when ui-chat did initial compensation',
+        scroller.scrollTop === 2200 && overflowHistory.includes('hidden'),
+        `scrollTop=${scroller.scrollTop}, overflowHistory=${JSON.stringify(overflowHistory)}`)
+
+      // Case O: Smooth incremental upward scrolling after prepend never triggers false snap-back recovery
+      resetWindow(200)
+      const oldRowsO = [makeRow('t17-u', 60, { kind: 'user' }), makeRow('t17-a', 1940)]
+      flow.children = [...oldRowsO, ...flow.children]
+      layoutFlow()
+      flowObs.trigger([{ target: flow, addedNodes: oldRowsO, removedNodes: [] }])
+      overflowHistory.length = 0
+      for (let top = 2120; top >= 1000; top -= 80) {
+        scroller.scrollTop = top
+        emitScrollerEvent('scroll')
+      }
+      flushRaf()
+      check('smooth incremental upward scrolling after prepend never triggers false snap-back intervention',
+        scroller.scrollTop === 1000 && overflowHistory.length === 0,
+        `scrollTop=${scroller.scrollTop}, overflowHistory=${JSON.stringify(overflowHistory)}`)
+
+      comp8Live.unmount()
+    } finally {
+      c8.cleanup()
+      globalThis.MutationObserver = prevMutationObserver
+      globalThis.ResizeObserver = prevResizeObserver
+      globalThis.requestAnimationFrame = prevRaf
+      globalThis.cancelAnimationFrame = prevCancelRaf
+      if (prevNavigator === undefined) Reflect.deleteProperty(globalThis, 'navigator')
+      else Object.defineProperty(globalThis, 'navigator', prevNavigator)
+    }
   }
 } finally {
   await rm(work, { recursive: true, force: true })

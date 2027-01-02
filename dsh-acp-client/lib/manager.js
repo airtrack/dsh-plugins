@@ -1222,10 +1222,12 @@ export class AcpManager {
       turn,
       step: 0,
       stepOpen: false,
+      stepCommitted: false,
       segmentOpen: false,
       blocks: [],
       reasoning: [],
       live: undefined,
+      liveRetainedStep: undefined,
       tools: new Set(),
     }
     record.pendingTurn = pending
@@ -2471,6 +2473,8 @@ export class AcpManager {
     record.openTools?.clear()
     session.append('step/end', { turn: pending.turn, step: pending.step })
     pending.stepOpen = false
+    pending.stepCommitted = false
+    pending.liveRetainedStep = undefined
   }
 
   #appendText(record, text) {
@@ -2518,6 +2522,12 @@ export class AcpManager {
 
   #startLive(record, pending) {
     if (pending.live !== undefined) return
+    // ClientAssistantStream retains the previous live attempt for (turn, step)
+    // until step/end arrives. Starting another live attempt while an open tool
+    // keeps the same step open would force a client rebaseline (full window
+    // replace); skip live frames for the secondary segment and let the durable
+    // assistant/message commit normally.
+    if (pending.liveRetainedStep === pending.step) return
     // Every live frame consumes the next revision: the host accumulator and
     // the client follow stream both require frame.revision === previous + 1.
     record.liveRevision += 1
@@ -2558,6 +2568,9 @@ export class AcpManager {
       index: pending.live.index,
       outcome,
     })
+    if (outcome?.kind === 'committed' && outcome.eventType === 'assistant/message') {
+      pending.liveRetainedStep = pending.step
+    }
     pending.live = undefined
   }
 
@@ -2584,6 +2597,13 @@ export class AcpManager {
     const pending = record.pendingTurn
     if (session === undefined || pending === undefined) return
     if (pending.blocks.length === 0 && pending.reasoning.length === 0 && toolCalls.length === 0) return
+    // If a secondary segment buffered without a live attempt while a tool held
+    // the previous step open, and all open tools have since settled, close that
+    // step first so this durable message lands in a fresh (turn, step) instead
+    // of overwriting the previous assistant-step node.
+    if (pending.stepCommitted === true && (record.openTools?.size ?? 0) === 0 && pending.live === undefined) {
+      this.#closeStep(record)
+    }
     this.#ensureStep(record)
     const content = []
     const stream = []
@@ -2637,6 +2657,7 @@ export class AcpManager {
     this.#endLive(record, pending, { kind: 'committed', eventType: 'assistant/message', seq })
     pending.blocks = []
     pending.reasoning = []
+    pending.stepCommitted = true
     pending.segmentCommitted = true
   }
 
@@ -2644,6 +2665,13 @@ export class AcpManager {
     const pending = this.#pendingTurn(record)
     const session = this.#ctx.sessions.get(record.dshSessionId)
     if (session === undefined) return undefined
+    if (pending.segmentCommitted === true) {
+      // Consecutive tool calls without intervening text must start a fresh step
+      // once prior tools have settled; reusing (turn, step) causes ui-chat's
+      // assistant-step node to overwrite earlier text/reasoning in that step.
+      if ((record.openTools?.size ?? 0) === 0) this.#closeStep(record)
+      pending.segmentCommitted = false
+    }
     const callId = String(update.toolCallId ?? `tool-${randomUUID()}`)
     // Shape the call for the native harness card family it belongs to. The
     // assistant advertisement and the tool/call event must agree on the name

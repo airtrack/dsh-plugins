@@ -17,6 +17,7 @@ window.__ModuleLoader__.load({
 
     const en = {
       'picker.label': 'ACP agent',
+      'picker.shortLabel': 'ACP',
       'picker.agentValue': 'ACP · {name}',
       'picker.menuTitle': 'Use an external ACP agent',
       'picker.menuHint': 'The agent runs in this workspace with its own tools and model. This choice is final after the first message.',
@@ -131,6 +132,7 @@ window.__ModuleLoader__.load({
 
     const zh = {
       'picker.label': 'ACP 外部 Agent',
+      'picker.shortLabel': 'ACP',
       'picker.agentValue': 'ACP · {name}',
       'picker.menuTitle': '使用外部 ACP Agent',
       'picker.menuHint': '该 Agent 在此工作区运行，使用它自己的工具与模型。发送第一条消息后不能再切换。',
@@ -802,6 +804,7 @@ window.__ModuleLoader__.load({
 .acp-chip-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acp-chip-caption { flex: none; color: var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary, inherit)); }
 .acp-chip-icon { display: none; flex: none; }
+.acp-chip-picker-short { display: none; }
 /* Narrow card (mobile web, side panels): the resident composer collapses its
    mode/model triggers to icons; the ACP toolbar does the same so the row stays
    one line instead of stacking chips. */
@@ -821,6 +824,11 @@ window.__ModuleLoader__.load({
   .acp-chip-config .acp-chip-label { display: none; }
   .acp-chip-config .acp-chip-icon { display: inline-flex; }
   .acp-chip-config { max-width: none; }
+  /* Blank-session picker inside the native InputBar .row: shorten to "ACP"
+     so the trailing group stays on one line with the native controls. */
+  .acp-chip-picker { padding: 0 4px 0 6px; }
+  .acp-chip-picker-full { display: none; }
+  .acp-chip-picker-short { display: inline; }
 }
 @container (max-width: 620px) {
   .acp-chip-mode .acp-chip-label { display: none; }
@@ -1223,8 +1231,9 @@ window.__ModuleLoader__.load({
         onSelect: id => { void pick(id) },
         anchor: h('button', {
           type: 'button',
-          className: 'acp-chip',
+          className: 'acp-chip acp-chip-picker',
           title: t('picker.label'),
+          'aria-label': t('picker.label'),
           'aria-haspopup': 'menu',
           'aria-expanded': open,
           disabled: busy !== undefined,
@@ -1236,7 +1245,8 @@ window.__ModuleLoader__.load({
           },
         },
         h(StatusDot, { state: busy !== undefined ? 'connecting' : 'idle' }),
-        h('span', { className: 'acp-chip-label' }, t('picker.label')),
+        h('span', { className: 'acp-chip-label acp-chip-picker-full' }, t('picker.label')),
+        h('span', { className: 'acp-chip-label acp-chip-picker-short', 'aria-hidden': true }, t('picker.shortLabel')),
         h(GlyphChevron, { open })),
       })
     }
@@ -1249,7 +1259,642 @@ window.__ModuleLoader__.load({
     function isMobileDevice() {
       if (typeof navigator === 'undefined') return false
       const { userAgent = '', platform = '', maxTouchPoints = 0 } = navigator
-      return /Android|iPhone|iPad|iPod/i.test(userAgent) || (platform === 'MacIntel' && maxTouchPoints > 1)
+      if (/Android|iPhone|iPad|iPod|HarmonyOS|OpenHarmony|Mobile/i.test(userAgent)) return true
+      if (platform === 'MacIntel' && maxTouchPoints > 1) return true
+      return typeof window !== 'undefined'
+        && typeof window.matchMedia === 'function'
+        && window.matchMedia('(pointer: coarse) and (hover: none)').matches === true
+    }
+
+    /**
+     * Guard an ACP session's shared conversation scrollport against
+     * uncompensated older-history prepends.
+     *
+     * After a mobile lock-screen reconnect (or while scrolling up through long
+     * ACP turns), DSH pages older history into `[data-slot="conversation.chat.flow"]`
+     * via `loadOlder()` + `consumeOlder()`. Multiple upstream `ui-chat` and
+     * browser-engine interactions can leave that prepend uncompensated or only
+     * partially compensated:
+     *   1. `'native'` consumption assumes CSS `overflow-anchor` will act when
+     *      `scrollTop > 0.5` at dispatch time, but Chromium suppresses
+     *      `overflow-anchor` at `scrollTop === 0`, when `ChatView`'s sibling
+     *      `--dsh-chat-flow-gap` rule changes the first pre-existing row's
+     *      `margin-top`, or when a turn is split across pages and Blink
+     *      anchors onto `turn-process` above the newly inserted earlier steps.
+     *   2. `'preserve'`/`'prepend'` anchors are dropped by `onIntent` if a
+     *      follow-up `touchstart`/`pointerdown` lands before React commits
+     *      (fatal on iOS Safari without `overflow-anchor`), or if a split-turn
+     *      re-grouping moves `turn-process` / replaces a boundary group seat.
+     *   3. Mobile momentum scrolling (notably iOS WebKit) can revert a single
+     *      `scrollTop` write on the next frame, and async layout growth inside
+     *      newly prepended turns (images, syntax-highlighted code blocks) can
+     *      shift content down after the initial commit without `overflow-anchor`.
+     *
+     * Tracking visible non-`turn-process` reading anchors (with their
+     * scroll-invariant `docTop = scrollTop + relTop`) lets the guard compute
+     * the exact uncompensated shift above the reader on any prepend commit
+     * (whole turns, split turns, moved/replaced boundary rows, or extended
+     * process groups), verify the write survived the next compositor frame,
+     * and absorb brief post-prepend layout growth above the viewport without
+     * interfering with tail-following, turn-rail jumps, or user disclosures.
+     */
+    function useAcpPrependScrollGuard(rootRef, sessionId) {
+      React.useEffect(() => {
+        if (sessionId === undefined || sessionId === '') return undefined
+        if (typeof MutationObserver !== 'function') return undefined
+        const root = rootRef.current
+        if (root === null || root === undefined || typeof root.closest !== 'function') return undefined
+        const scroller = root.closest('[data-conversation-scroll]')
+        if (scroller === null || scroller === undefined) return undefined
+
+        const MIN_GROWTH_PX = 24
+        const MIN_UNCOMPENSATED_PX = 32
+        const POST_PREPEND_WINDOW_MS = 450
+        const VERIFY_WINDOW_MS = 350
+        const VERIFY_MAX_RECOVERIES = 3
+
+        let observedFlow = null
+        let flowObserver = null
+        let discoveryObserver = null
+        let viewSlotObserver = null
+        let resizeObserver = null
+        let resizeTimer = null
+        let verifyRaf = null
+        let savedAnchors = []
+        let resizeBaseline = null
+        let pendingVerify = null
+        let touchActive = false
+
+        const isFlowRow = (node) => (
+          node !== null
+          && typeof node === 'object'
+          && typeof node.hasAttribute === 'function'
+          && node.hasAttribute('data-chat-flow-key')
+        )
+
+        const isQuickVisibleRow = (node) => (
+          isFlowRow(node)
+          && node.isConnected !== false
+          && !node.hasAttribute('hidden')
+          && !node.hasAttribute('data-chat-empty')
+        )
+
+        const isHiddenOrEmpty = (node) => {
+          if (node === null || node === undefined || node.isConnected === false) return true
+          if (node.hasAttribute?.('hidden') || node.hasAttribute?.('data-chat-empty')) return true
+          if (typeof node.closest === 'function' && node.closest('[hidden]') !== null) return true
+          const rect = typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect() : null
+          return rect === null || rect.height <= 0
+        }
+
+        const isVisibleFlowRow = (node) => isFlowRow(node) && !isHiddenOrEmpty(node)
+
+        const isEligibleAnchor = (node) => (
+          isVisibleFlowRow(node)
+          && node.getAttribute?.('data-chat-flow-kind') !== 'turn-process'
+        )
+
+        const isGuardBypassed = () => (
+          scroller.querySelector?.('[data-chat-following-tail]') !== null
+          || scroller.querySelector?.('nav [aria-busy="true"]') !== null
+        )
+
+        const scrollerTopOf = () => (
+          typeof scroller.getBoundingClientRect === 'function' ? scroller.getBoundingClientRect().top : 0
+        )
+
+        const clampScrollTop = (value) => {
+          const maxScrollTop = Math.max(0, (Number(scroller.scrollHeight) || 0) - (Number(scroller.clientHeight) || 0))
+          return Math.min(maxScrollTop, Math.max(0, value))
+        }
+
+        const resolveCandidateAnchor = (row, viewportTop) => {
+          if (!isEligibleAnchor(row)) return null
+          if (row.hasAttribute?.('data-chat-group-key')) {
+            const body = row.querySelector?.('[data-step-process-body]')
+            if (body !== null && body !== undefined && !isHiddenOrEmpty(body)
+              && (Number(body.scrollHeight) || 0) <= (Number(body.clientHeight) || 0) + 1) {
+              const content = body.querySelector?.('[data-step-process-content]')
+              for (const inner of content?.children ?? []) {
+                if (!isEligibleAnchor(inner)) continue
+                const rect = inner.getBoundingClientRect()
+                if (rect.bottom > viewportTop) return inner
+              }
+            }
+          }
+          return row
+        }
+
+        const makeAnchorSnapshot = (el, viewportTop, scrollTop) => {
+          const rect = el.getBoundingClientRect()
+          const relTop = rect.top - viewportTop
+          return {
+            element: el,
+            flowKey: el.getAttribute?.('data-chat-flow-key') ?? null,
+            anchorKey: el.getAttribute?.('data-chat-anchor-key') ?? null,
+            nodeKey: el.getAttribute?.('data-chat-node-key') ?? null,
+            relTop,
+            scrollTop,
+            docTop: scrollTop + relTop,
+          }
+        }
+
+        const captureAnchors = () => {
+          const scrollTop = Number(scroller.scrollTop) || 0
+          if (observedFlow === null || observedFlow.isConnected === false) {
+            savedAnchors = []
+            return
+          }
+          const children = observedFlow.children ?? []
+          const count = children.length
+          if (count === 0) {
+            savedAnchors = []
+            return
+          }
+          const viewportTop = scrollerTopOf()
+          let start = 0
+          if (count > 24) {
+            let low = 0
+            let high = count
+            while (low < high) {
+              const mid = (low + high) >>> 1
+              let probe = mid
+              while (probe < high) {
+                const candidate = children[probe]
+                if (isQuickVisibleRow(candidate)) {
+                  const rect = candidate.getBoundingClientRect?.()
+                  if (rect !== undefined && rect !== null && rect.height > 0) break
+                }
+                probe += 1
+              }
+              if (probe === high) {
+                high = mid
+                continue
+              }
+              const rect = children[probe].getBoundingClientRect()
+              if (rect.bottom > viewportTop) high = probe
+              else low = probe + 1
+            }
+            start = low
+          }
+          const collected = []
+          for (let i = start; i < count && collected.length < 3; i += 1) {
+            const child = children[i]
+            if (!isEligibleAnchor(child)) continue
+            const rect = child.getBoundingClientRect()
+            if (rect.bottom <= viewportTop) continue
+            const target = resolveCandidateAnchor(child, viewportTop)
+            if (target !== null) collected.push(makeAnchorSnapshot(target, viewportTop, scrollTop))
+          }
+          if (collected.length === 0) {
+            for (let i = 0; i < count && collected.length < 3; i += 1) {
+              const child = children[i]
+              if (!isEligibleAnchor(child)) continue
+              const target = resolveCandidateAnchor(child, viewportTop)
+              if (target !== null) collected.push(makeAnchorSnapshot(target, viewportTop, scrollTop))
+            }
+          }
+          savedAnchors = collected
+        }
+
+        const findByAttr = (attr, value) => {
+          if (value === null || value === '' || observedFlow === null) return null
+          if (typeof observedFlow.querySelector === 'function') {
+            const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+              ? CSS.escape(value)
+              : String(value).replace(/["\\]/g, '\\$&')
+            const hit = observedFlow.querySelector(`[${attr}="${escaped}"]`)
+            if (hit !== null && isEligibleAnchor(hit)) return hit
+          }
+          for (const child of observedFlow.children ?? []) {
+            if (child.getAttribute?.(attr) === value && isEligibleAnchor(child)) return child
+          }
+          return null
+        }
+
+        const isInObservedFlow = (node) => {
+          if (node === null || node === undefined || observedFlow === null) return false
+          if (node.isConnected === false) return false
+          if (typeof observedFlow.contains === 'function') return observedFlow.contains(node)
+          if (node.isConnected === true) return true
+          return Array.prototype.includes.call(observedFlow.children ?? [], node)
+        }
+
+        const resolveSavedAnchor = (saved) => {
+          if (saved.element !== null && isInObservedFlow(saved.element) && isEligibleAnchor(saved.element)) {
+            return saved.element
+          }
+          return findByAttr('data-chat-anchor-key', saved.anchorKey)
+            ?? findByAttr('data-chat-flow-key', saved.flowKey)
+            ?? findByAttr('data-chat-node-key', saved.nodeKey)
+        }
+
+        const precedesNode = (candidate, anchor) => {
+          if (candidate === anchor) return false
+          if (typeof candidate.compareDocumentPosition === 'function') {
+            try {
+              return (candidate.compareDocumentPosition(anchor) & 4) !== 0
+            } catch { /* fallback to sibling index comparison */ }
+          }
+          const children = observedFlow?.children ?? []
+          const ci = Array.prototype.indexOf.call(children, candidate)
+          const ai = Array.prototype.indexOf.call(children, anchor)
+          return ci >= 0 && ai >= 0 && ci < ai
+        }
+
+        const collectAddedFlowRows = (records) => {
+          const added = []
+          const seen = new Set()
+          const recordRow = (node) => {
+            if (!seen.has(node)) {
+              seen.add(node)
+              added.push(node)
+            }
+          }
+          for (const record of records) {
+            const target = record.target
+            const relevantTarget = target === undefined
+              || target === observedFlow
+              || target?.hasAttribute?.('data-step-process-content') === true
+              || target?.hasAttribute?.('data-chat-flow') === true
+            if (!relevantTarget) continue
+            for (const node of record.addedNodes ?? []) {
+              if (isFlowRow(node)) {
+                recordRow(node)
+              } else if (node !== null && typeof node === 'object' && node.nodeType === 1
+                && typeof node.querySelectorAll === 'function') {
+                for (const descendant of node.querySelectorAll('[data-chat-flow-key]')) {
+                  recordRow(descendant)
+                }
+              }
+            }
+          }
+          return added
+        }
+
+        const clearVerify = () => {
+          if (verifyRaf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(verifyRaf)
+          verifyRaf = null
+          pendingVerify = null
+        }
+
+        const stopResizeWindow = () => {
+          resizeObserver?.disconnect()
+          resizeObserver = null
+          if (resizeTimer !== null) clearTimeout(resizeTimer)
+          resizeTimer = null
+          resizeBaseline = null
+        }
+
+        const reconcileResizeBaseline = () => {
+          if (resizeBaseline === null || observedFlow === null || observedFlow.isConnected === false) return
+          if (isGuardBypassed()) {
+            stopResizeWindow()
+            return
+          }
+          const anchorEl = isInObservedFlow(resizeBaseline.anchor.element) && isEligibleAnchor(resizeBaseline.anchor.element)
+            ? resizeBaseline.anchor.element
+            : null
+          if (anchorEl === null) {
+            stopResizeWindow()
+            return
+          }
+          const viewportTop = scrollerTopOf()
+          const curScrollTop = Number(scroller.scrollTop) || 0
+          const curRelTop = anchorEl.getBoundingClientRect().top - viewportTop
+          const curDocTop = curScrollTop + curRelTop
+          const extraAbove = curDocTop - resizeBaseline.docTop
+          if (Math.abs(extraAbove) <= 4) {
+            resizeBaseline.scrollTop = curScrollTop
+            return
+          }
+          if (extraAbove > MIN_GROWTH_PX) {
+            const extraScrollGain = curScrollTop - resizeBaseline.scrollTop
+            const extraUncompensated = extraAbove - Math.max(0, extraScrollGain)
+            if (extraUncompensated > MIN_GROWTH_PX) {
+              const target = clampScrollTop(curScrollTop + extraUncompensated)
+              scroller.scrollTop = target
+              const settledTop = Number(scroller.scrollTop) || 0
+              const settledRel = anchorEl.getBoundingClientRect().top - viewportTop
+              resizeBaseline = {
+                anchor: makeAnchorSnapshot(anchorEl, viewportTop, settledTop),
+                docTop: settledTop + settledRel,
+                scrollTop: settledTop,
+              }
+              captureAnchors()
+              return
+            }
+          }
+          resizeBaseline.docTop = curDocTop
+          resizeBaseline.scrollTop = curScrollTop
+        }
+
+        const startResizeWindow = (anchorEl) => {
+          stopResizeWindow()
+          if (typeof ResizeObserver !== 'function' || observedFlow === null) return
+          const viewportTop = scrollerTopOf()
+          const scrollTop = Number(scroller.scrollTop) || 0
+          const snapshot = makeAnchorSnapshot(anchorEl, viewportTop, scrollTop)
+          resizeBaseline = { anchor: snapshot, docTop: snapshot.docTop, scrollTop }
+          const target = observedFlow.parentElement ?? observedFlow
+          resizeObserver = new ResizeObserver(() => { reconcileResizeBaseline() })
+          resizeObserver.observe(target)
+          resizeTimer = setTimeout(stopResizeWindow, POST_PREPEND_WINDOW_MS)
+        }
+
+        const runVerifyStep = (source = 'raf') => {
+          const job = pendingVerify
+          if (job === null || observedFlow === null || observedFlow.isConnected === false || isGuardBypassed()) {
+            clearVerify()
+            return false
+          }
+          const now = Date.now()
+          if (source !== 'touchend' && now > job.deadline && !(touchActive && job.waitingForTouchEnd)) {
+            clearVerify()
+            return false
+          }
+          const anchorEl = isInObservedFlow(job.anchor.element) && isEligibleAnchor(job.anchor.element)
+            ? job.anchor.element
+            : null
+          if (anchorEl === null) {
+            clearVerify()
+            return false
+          }
+          const viewportTop = scrollerTopOf()
+          const curScrollTop = Number(scroller.scrollTop) || 0
+          const curRelTop = anchorEl.getBoundingClientRect().top - viewportTop
+          const threshold = Math.max(180, job.applied * 0.45)
+          const jumpBack = job.lastScrollTop - curScrollTop
+          const visualDrop = curRelTop - job.expectedRelTop
+          // Detect a discontinuous compositor / iOS WKChildScrollView snap-back
+          // (either back to pre-prepend scrollTop or clamped to old maxScrollTop)
+          // while letting smooth incremental user scrolling pass untouched.
+          const reverted = jumpBack > threshold && visualDrop > threshold
+          if (reverted && job.recoveries < VERIFY_MAX_RECOVERIES) {
+            job.recoveries += 1
+            if (scroller.style !== undefined) {
+              const prevOverflowY = scroller.style.overflowY
+              scroller.style.overflowY = 'hidden'
+              void scroller.offsetHeight
+              scroller.style.overflowY = prevOverflowY
+            }
+            const retryTarget = clampScrollTop(curScrollTop + (curRelTop - job.expectedRelTop))
+            scroller.scrollTop = retryTarget
+            const afterTop = Number(scroller.scrollTop) || retryTarget
+            const afterRel = anchorEl.getBoundingClientRect().top - viewportTop
+            job.lastScrollTop = afterTop
+            if (resizeBaseline !== null) {
+              resizeBaseline.docTop = afterTop + afterRel
+              resizeBaseline.scrollTop = afterTop
+            }
+            captureAnchors()
+            if (touchActive && source !== 'touchend' && now < job.touchDeadline) {
+              job.waitingForTouchEnd = true
+            }
+            if (source === 'raf' && job.framesLeft > 1 && typeof requestAnimationFrame === 'function') {
+              job.framesLeft -= 1
+              verifyRaf = requestAnimationFrame(() => {
+                verifyRaf = null
+                runVerifyStep('raf')
+              })
+            } else if (source === 'touchend') {
+              clearVerify()
+            }
+            return true
+          }
+          // Smooth user scrolling advances the baseline incrementally so normal
+          // momentum never accumulates into a false snap-back signal.
+          if (curScrollTop !== job.lastScrollTop) {
+            job.expectedRelTop += job.lastScrollTop - curScrollTop
+            job.lastScrollTop = curScrollTop
+          }
+          if (source === 'touchend') {
+            clearVerify()
+            return false
+          }
+          if (source === 'raf') {
+            job.framesLeft -= 1
+            if (job.framesLeft > 0 && now < job.deadline && typeof requestAnimationFrame === 'function') {
+              verifyRaf = requestAnimationFrame(() => {
+                verifyRaf = null
+                runVerifyStep('raf')
+              })
+            } else if (!job.waitingForTouchEnd) {
+              // Keep pendingVerify alive until job.deadline so a delayed
+              // WKChildScrollView scroll event can still be caught in onScroll.
+              verifyRaf = null
+            }
+          }
+          return false
+        }
+
+        const scheduleVerify = (anchorSnapshot, targetScrollTop, expectedRelTop, applied) => {
+          clearVerify()
+          const now = Date.now()
+          pendingVerify = {
+            anchor: anchorSnapshot,
+            lastScrollTop: targetScrollTop,
+            expectedRelTop,
+            applied,
+            framesLeft: 6,
+            recoveries: 0,
+            waitingForTouchEnd: false,
+            deadline: now + VERIFY_WINDOW_MS,
+            touchDeadline: now + 1500,
+          }
+          if (typeof requestAnimationFrame === 'function') {
+            verifyRaf = requestAnimationFrame(() => {
+              verifyRaf = null
+              runVerifyStep('raf')
+            })
+          }
+        }
+
+        const detachFlow = () => {
+          clearVerify()
+          stopResizeWindow()
+          flowObserver?.disconnect()
+          flowObserver = null
+          viewSlotObserver?.disconnect()
+          viewSlotObserver = null
+          observedFlow = null
+          savedAnchors = []
+        }
+
+        const stopDiscovery = () => {
+          discoveryObserver?.disconnect()
+          discoveryObserver = null
+        }
+
+        const findFlow = () => (
+          scroller.querySelector?.('[data-slot="conversation.chat.flow"]')
+          ?? scroller.querySelector?.('[data-chat-flow]:not([data-step-process-content])')
+          ?? null
+        )
+
+        const handleFlowMutations = (records) => {
+          if (observedFlow === null || observedFlow.isConnected === false) {
+            detachFlow()
+            startDiscovery()
+            return
+          }
+          // Upgrade from fallback `.column[data-chat-flow]` once the flow slot mounts.
+          if (observedFlow.getAttribute?.('data-slot') !== 'conversation.chat.flow') {
+            const exact = scroller.querySelector?.('[data-slot="conversation.chat.flow"]')
+            if (exact !== null && exact !== undefined && exact !== observedFlow) {
+              attachFlow(exact)
+              return
+            }
+          }
+          // Tail-following views and active turn-rail jumps own their own
+          // scroll position; never interfere with them.
+          if (isGuardBypassed()) {
+            clearVerify()
+            stopResizeWindow()
+            captureAnchors()
+            return
+          }
+          const addedRows = collectAddedFlowRows(records)
+          if (addedRows.length === 0) {
+            if (savedAnchors.length === 0) captureAnchors()
+            return
+          }
+
+          let matchedSaved = null
+          let anchorEl = null
+          for (const saved of savedAnchors) {
+            const resolved = resolveSavedAnchor(saved)
+            if (resolved !== null) {
+              matchedSaved = saved
+              anchorEl = resolved
+              break
+            }
+          }
+          if (matchedSaved === null || anchorEl === null) {
+            captureAnchors()
+            return
+          }
+          // Confirm at least one newly added visible flow row actually precedes
+          // our reading anchor (rules out tail appends and pure disclosures).
+          let insertedAboveAnchor = false
+          for (const row of addedRows) {
+            if (isVisibleFlowRow(row) && precedesNode(row, anchorEl)) {
+              insertedAboveAnchor = true
+              break
+            }
+          }
+          if (!insertedAboveAnchor) {
+            captureAnchors()
+            return
+          }
+
+          const viewportTop = scrollerTopOf()
+          const nowScrollTop = Number(scroller.scrollTop) || 0
+          const nowRelTop = anchorEl.getBoundingClientRect().top - viewportTop
+          const nowDocTop = nowScrollTop + nowRelTop
+          const contentAddedAbove = nowDocTop - matchedSaved.docTop
+          const scrollGain = nowScrollTop - matchedSaved.scrollTop
+          const uncompensated = contentAddedAbove - Math.max(0, scrollGain)
+
+          let expectedRelTop = nowRelTop
+          if (contentAddedAbove > MIN_GROWTH_PX && uncompensated > MIN_UNCOMPENSATED_PX) {
+            const target = clampScrollTop(nowScrollTop + uncompensated)
+            const applied = target - nowScrollTop
+            if (applied > 0) {
+              expectedRelTop = nowRelTop - applied
+              scroller.scrollTop = target
+            }
+          }
+          if (contentAddedAbove > MIN_GROWTH_PX) {
+            const finalScrollTop = Number(scroller.scrollTop) || 0
+            const totalCompensation = finalScrollTop - matchedSaved.scrollTop
+            if (totalCompensation > MIN_UNCOMPENSATED_PX) {
+              scheduleVerify(
+                makeAnchorSnapshot(anchorEl, viewportTop, finalScrollTop),
+                finalScrollTop,
+                expectedRelTop,
+                totalCompensation,
+              )
+            }
+            startResizeWindow(anchorEl)
+          }
+          captureAnchors()
+        }
+
+        const attachFlow = (flow) => {
+          if (flow === null || flow === undefined || flow === observedFlow) return false
+          detachFlow()
+          observedFlow = flow
+          flowObserver = new MutationObserver(handleFlowMutations)
+          flowObserver.observe(flow, { childList: true, subtree: true })
+          const viewSlot = flow.closest?.('[data-slot="conversation.view"]') ?? flow.parentElement
+          if (viewSlot !== null && viewSlot !== undefined && viewSlot !== flow) {
+            viewSlotObserver = new MutationObserver(() => {
+              if (observedFlow !== null && observedFlow.isConnected === false) {
+                detachFlow()
+                startDiscovery()
+              }
+            })
+            viewSlotObserver.observe(viewSlot, { childList: true })
+          }
+          captureAnchors()
+          return true
+        }
+
+        const startDiscovery = () => {
+          if (discoveryObserver !== null) return
+          const existing = findFlow()
+          if (attachFlow(existing)) return
+          discoveryObserver = new MutationObserver(() => {
+            const found = findFlow()
+            if (attachFlow(found)) stopDiscovery()
+          })
+          discoveryObserver.observe(scroller, { childList: true, subtree: true })
+        }
+
+        const onScroll = () => {
+          if (pendingVerify !== null && runVerifyStep('scroll')) return
+          if (resizeBaseline !== null) reconcileResizeBaseline()
+          captureAnchors()
+        }
+
+        const onGesture = (event) => {
+          if (event?.type === 'touchstart') touchActive = true
+          // Clicking an in-flow disclosure button should expand naturally without
+          // triggering post-prepend height compensation.
+          if (resizeBaseline !== null && event?.target?.closest?.('[data-chat-flow-key] button, [data-chat-flow-key] [role="button"], [data-chat-flow-key] summary') != null) {
+            stopResizeWindow()
+          }
+          captureAnchors()
+        }
+
+        const onTouchEnd = (event) => {
+          touchActive = Number(event?.touches?.length ?? 0) > 0
+          if (!touchActive && pendingVerify?.waitingForTouchEnd === true) {
+            runVerifyStep('touchend')
+          }
+          captureAnchors()
+        }
+
+        scroller.addEventListener?.('scroll', onScroll, { passive: true })
+        scroller.addEventListener?.('touchstart', onGesture, { passive: true, capture: true })
+        scroller.addEventListener?.('touchend', onTouchEnd, { passive: true, capture: true })
+        scroller.addEventListener?.('touchcancel', onTouchEnd, { passive: true, capture: true })
+        scroller.addEventListener?.('pointerdown', onGesture, { passive: true, capture: true })
+        scroller.addEventListener?.('wheel', captureAnchors, { passive: true, capture: true })
+        startDiscovery()
+
+        return () => {
+          scroller.removeEventListener?.('scroll', onScroll)
+          scroller.removeEventListener?.('touchstart', onGesture, true)
+          scroller.removeEventListener?.('touchend', onTouchEnd, true)
+          scroller.removeEventListener?.('touchcancel', onTouchEnd, true)
+          scroller.removeEventListener?.('pointerdown', onGesture, true)
+          scroller.removeEventListener?.('wheel', captureAnchors, true)
+          stopDiscovery()
+          detachFlow()
+        }
+      }, [rootRef, sessionId])
     }
 
     // ------------------------------------------------------------------ composer
@@ -2021,11 +2666,13 @@ window.__ModuleLoader__.load({
       const [menuAlign, setMenuAlign] = React.useState('left')
       const [dragOver, setDragOver] = React.useState(false)
       const [previewImage, setPreviewImage] = React.useState(null)
+      const rootRef = React.useRef(null)
       const textarea = React.useRef(null)
       const fileInput = React.useRef(null)
       const dragDepth = React.useRef(0)
       const agentAnchor = React.useRef(null)
       const ime = useCompositionGuard()
+      useAcpPrependScrollGuard(rootRef, sessionId)
 
       React.useEffect(() => {
         if (previewImage !== null && !images.some(item => item.id === previewImage.id)) {
@@ -2340,7 +2987,7 @@ window.__ModuleLoader__.load({
           onClick: send,
         }
 
-      return h('div', { className: 'acp-root acp-slot' },
+      return h('div', { ref: rootRef, className: 'acp-root acp-slot' },
         showLogs === true
           ? h('div', { className: 'acp-banner' },
             h('div', null, t('composer.logsHint')),
